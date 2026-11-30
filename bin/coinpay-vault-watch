@@ -1,22 +1,49 @@
 #!/usr/bin/env bash
-# coinpay-vault-watch --check: read-only capability and signing-format report.
-# Remind Anthony before CoinPay's operator vault locks, and tell him at once when it is locked
-# (only applicable when the deployed runtime supports the vault).
+# coinpay-vault-watch: tell Anthony before CoinPay's operator vault locks, at once when it is
+# locked, and when a gas relayer float is running low.
+#   coinpay-vault-watch            the cron tick
+#   coinpay-vault-watch --check    read-only capability and signing-format report
+#   coinpay-vault-watch --relayers print relayer balances and thresholds, send nothing
+#   coinpay-vault-watch --test     send ONE email labelled TEST through the real delivery path
 # Capability and pending signing formats come from a read-only runtime probe.
 # For vault-capable runtimes, status comes from the CURRENT container log:
 #   "[operator-keys] unlocked until <ISO>"  /  "operator keys locked".
+# Delivery (fixed 2026-11-30): email from the riotcoder mailbox over SMTP (Forward Email) to
+# ALERT_EMAIL (~/.config/alert/env, ettinger@gmail.com), plus a phone call through smshub
+# (`alert --severity critical`) for the critical ones. It used to email via Resend with
+# RESEND_API_KEY unset (always failed) and smshub answered 423 while its own key vault was
+# locked, so 11-18..11-30 nothing reached him. Each delivery's outcome is in watch.log.
 # Cron: */15 * * * *  coinpay-vault-watch      (stamps in ~/.local/state/coinpay-vault-watch)
 set -uo pipefail
 export PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin"
 C=coinpayportalcom-app-1; S="$HOME/.local/state/coinpay-vault-watch"; mkdir -p "$S"
 URL="https://coinpayportal.com/admin/operator-vault"
 TO=$(grep -h '^ALERT_EMAIL=' "$HOME/.config/alert/env" 2>/dev/null | cut -d= -f2- | tr -d '"')
+TO=${TO:-ettinger@gmail.com}
+FROM_ACCOUNT=${COINPAY_WATCH_MAIL_ACCOUNT:-riotcoder}
+SIG="-- riotcoder (coinpay-vault-watch on dev2)"
 log(){ printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >> "$S/watch.log"; }
-notify(){ # <subject> <body> — one critical alert; smshub chooses the delivery channel.
-  if [ -n "$TO" ]; then
-    env -u RESEND_API_KEY mail send --to "$TO" --subject "$1" --via resend --body "$2" >/dev/null 2>&1 || log "email failed: $1"
+email(){ # <subject> <body>: SMTP from the riotcoder mailbox; logs the sent id or the error.
+  local out rc
+  out=$(env -u RESEND_API_KEY mail send -a "$FROM_ACCOUNT" --via smtp --to "$TO" --subject "$1" --body "$2" --json 2>&1); rc=$?
+  if [ $rc -eq 0 ]; then
+    log "emailed $TO via $FROM_ACCOUNT smtp: $1 :: id $(printf '%s' "$out" | python3 -I -c 'import json,sys
+t=sys.stdin.read(); i=t.find("{")
+try: print(json.loads(t[i:]).get("id"))
+except Exception: print("?")')"
+    return 0
   fi
-  alert --severity critical --key coinpay-vault-call --every 6h "$1" >/dev/null 2>&1 || log "critical alert failed"
+  log "email FAILED ($FROM_ACCOUNT -> $TO): $1 :: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-300)"; return 1
+}
+call(){ # <key> <every> <message>: phone call via smshub. We already emailed, so no email fallback.
+  local out rc
+  out=$(ALERT_EMAIL_FALLBACK=0 alert --severity critical --key "$1" --every "$2" "$3" 2>&1); rc=$?
+  if [ $rc -eq 0 ]; then log "call ok [$1]"; else log "call FAILED [$1] (smshub; see ~/.local/state/alert/alert.log): ${out:0:200}"; fi
+  return $rc
+}
+notify(){ # <subject> <body> — email plus one critical call (6h key) for vault problems.
+  email "$1" "$2"
+  call coinpay-vault-call 6h "$1"
   log "notified: $1"
 }
 notify_issue(){
@@ -27,6 +54,96 @@ notify_issue(){
     notify "$1" "$2"
   fi
 }
+
+# ---- gas relayer floats -------------------------------------------------------------------
+# One EVM relayer account pays gas for x402 settles and token sweeps on every EVM chain.
+RELAYER=${COINPAY_RELAYER:-0x293b308e2A189146F1F938B787e93d60a6fA87B6}
+# name|native|rpc (first that answers)|floor wei for WARN_SETTLES settles (used when gas reads cheap)
+RELAYER_NETS=(
+  "Base|ETH|https://mainnet.base.org https://base.drpc.org|33000000000000"
+  "Ethereum|ETH|https://eth.drpc.org https://ethereum-rpc.publicnode.com|0"
+  "Polygon|POL|https://polygon.drpc.org https://polygon-bor-rpc.publicnode.com|0"
+)
+SETTLE_GAS=150000   # TRANSFER_WITH_AUTHORIZATION_GAS_LIMIT in coinpayportal src/lib/x402/settle-v2.ts
+WARN_SETTLES=20     # warn while the float still covers this many settles; critical under 1
+relayer_report(){ # prints: name native balance_wei warn_wei settle_wei   (one line per answering chain)
+  local entry name native rpcs floor rpc
+  # Tests (and a dead RPC day) can hand in the report instead; COINPAY_WATCH_RELAYERS=0 skips it.
+  [ "${COINPAY_WATCH_RELAYERS:-1}" = 0 ] && return 0
+  if [ -n "${COINPAY_WATCH_RELAYER_REPORT:-}" ]; then cat "$COINPAY_WATCH_RELAYER_REPORT"; return 0; fi
+  for entry in "${RELAYER_NETS[@]}"; do
+    IFS='|' read -r name native rpcs floor <<<"$entry"
+    for rpc in $rpcs; do
+      python3 -I - "$rpc" "$RELAYER" "$SETTLE_GAS" "$WARN_SETTLES" "$floor" "$name" "$native" <<'PY' && break
+import json, sys, urllib.request
+rpc, addr, gas, n, floor, name, native = sys.argv[1:8]
+def call(method, params):
+    req = urllib.request.Request(rpc, data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode(),
+                                 headers={"content-type": "application/json", "user-agent": "coinpay-vault-watch"})
+    r = json.load(urllib.request.urlopen(req, timeout=15))
+    return int(r["result"], 16)
+try:
+    bal = call("eth_getBalance", [addr, "latest"]); price = call("eth_gasPrice", [])
+except Exception:
+    sys.exit(1)
+settle = int(gas) * price
+print(name, native, bal, max(settle * int(n), int(floor)), settle)
+PY
+    done
+  done
+}
+fmt(){ python3 -I -c 'import sys;print(f"{int(sys.argv[1])/1e18:.8f}".rstrip("0").rstrip("."))' "$1"; }
+check_relayers(){
+  local name native bal warn settle due=0 crit=0 lines="" now
+  now=$(date -u +%s)
+  while read -r name native bal warn settle; do
+    [ -n "$name" ] || continue
+    local level=ok
+    if python3 -I -c 'import sys;sys.exit(0 if int(sys.argv[1])<int(sys.argv[2]) else 1)' "$bal" "$settle"; then level=EMPTY
+    elif python3 -I -c 'import sys;sys.exit(0 if int(sys.argv[1])<int(sys.argv[2]) else 1)' "$bal" "$warn"; then level=low; fi
+    local stamp="$S/relayer-$name"
+    if [ "$level" = ok ]; then rm -f "$stamp"; continue; fi
+    local left; left=$(python3 -I -c 'import sys;s=int(sys.argv[2]);print(int(sys.argv[1])//s if s else 0)' "$bal" "$settle")
+    lines+="- ${name}: $(fmt "$bal") ${native} = about ${left} settles at current gas (warn below $(fmt "$warn") ${native}, ${WARN_SETTLES} settles)"
+    [ "$level" = EMPTY ] && lines+=" -- EMPTY, settles and sweeps on ${name} are failing"
+    lines+=$'\n'
+    [ "$level" = EMPTY ] && crit=1
+    # Re-alert a chain every 24h while low, every 6h while empty; at once when it newly drops.
+    local every=86400; [ "$level" = EMPTY ] && every=21600
+    local last; last=$(cat "$stamp" 2>/dev/null || echo 0)
+    [ $((now - last)) -ge $every ] && due=1
+  done < <(relayer_report)
+  [ "$due" = 1 ] || return 0
+  local subj="CoinPay gas relayer float is low"; [ "$crit" = 1 ] && subj="CoinPay gas relayer is EMPTY on a chain: payments cannot settle"
+  if email "$subj" "The CoinPay gas relayer pays the network fee for every x402 settlement and token sweep.
+When it runs out, settlements fail with \"top up the float\" and payments sit unforwarded.
+
+Relayer (same address on every EVM chain): ${RELAYER}
+${lines}
+Top up: send the native coin on that chain to the address above. A Base settle costs ~0.00000165 ETH.
+This repeats every 24h while low (6h while empty) and stops once it is above the line.
+${SIG}"; then
+    printf '%s' "$lines" | sed -n 's/^- \([A-Za-z]*\):.*/\1/p' | while read -r n; do echo "$now" > "$S/relayer-$n"; done
+  fi
+  [ "$crit" = 1 ] && call coinpay-relayer-empty 6h "$subj" >/dev/null
+  log "relayers: ${lines//$'\n'/; }"
+}
+
+case "${1:-}" in
+  --relayers)
+    relayer_report | while read -r name native bal warn settle; do
+      echo "$name: $(fmt "$bal") $native  warn<$(fmt "$warn")  settle~$(fmt "$settle")"; done
+    exit 0 ;;
+  --test)
+    email "TEST: coinpay-vault-watch alert delivery (ignore)" "TEST ONLY, nothing is wrong. This checks that coinpay-vault-watch on dev2 can reach you.
+
+From 11-18 to 11-30 its vault-locked alerts never arrived: email went via Resend with no key, and smshub calls got HTTP 423 because smshub's own key vault is locked. Email now goes from the riotcoder mailbox over SMTP. Calls still need smshub's vault unlocked (smshub.dev Settings).
+
+Now watched: the vault lock (every 6h while locked), unlock expiry reminders at 48h/24h/6h/1h, and the gas relayer float on Base, Ethereum and Polygon (warns below ${WARN_SETTLES} settles' worth).
+${SIG}" && exit 0 || exit 1 ;;
+esac
+[ "${1:-}" = --check ] || check_relayers || true
+
 # Ask the CURRENT runtime and database, rather than interpreting missing logs as a lock.
 tool_root=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)
 probe_file="${COINPAY_WATCH_PROBE:-$tool_root/lib/coinpay-vault-watch/probe.mjs}"
@@ -51,16 +168,18 @@ line=$(docker logs "$C" 2>&1 | grep -E '\[operator-keys\] unlocked until|operato
 now=$(date -u +%s)
 if [[ "$line" =~ unlocked\ until\ ([0-9TZ:.-]+) ]] && until=$(date -u -d "${BASH_REMATCH[1]}" +%s 2>/dev/null) && [ "$until" -gt "$now" ]; then
   rm -f "$S/locked"
-  left=$(( (until - now) / 3600 )); when=$(date -u -d "@$until" '+%a %b %-d %H:%M UTC')
-  for h in 48 24 6 1; do
+  left="$(( (until - now) / 3600 ))h"; [ $((until - now)) -lt 3600 ] && left="$(( (until - now) / 60 ))min"
+  when=$(date -u -d "@$until" '+%a %b %-d %H:%M UTC')
+  for h in 1 6 24 48; do
     stamp="$S/remind-$until-$h"
-    if [ $((until - now)) -le $((h * 3600)) ] && [ ! -e "$stamp" ]; then
-      touch "$stamp"
-      notify "CoinPay vault locks in ${left}h (${when})" "CoinPay's operator vault locks at ${when}. When it locks, customer payments stop being forwarded to merchants.
+    if [ $((until - now)) -le $((h * 3600)) ]; then
+      [ -e "$stamp" ] && break
+      for big in 1 6 24 48; do [ "$big" -ge "$h" ] && touch "$S/remind-$until-$big"; done
+      notify "CoinPay vault locks in ${left} (${when})" "CoinPay's operator vault locks at ${when}. When it locks, customer payments stop being forwarded to merchants.
 
 Unlock it before then: ${URL}  (click the eye, type your password, Unlock, 7 days).
 
--- riotcoder (coinpay-vault-watch on dev2)"
+${SIG}"
       break
     fi
   done
@@ -74,14 +193,20 @@ if [[ ! "$line" =~ operator\ keys\ locked ]] && [[ ! "$line" =~ unlocked\ until 
   notify_issue "CoinPay vault state is unknown; signing readiness needs verification" "This deployed version supports the operator vault, but its log has no explicit locked or unlocked status. No claim that payments are blocked can be made from missing logs. Check ${URL}."
   exit 0
 fi
-# Locked (expired, redeployed or restarted). Repeat every 6h until unlocked.
+# Locked. Say why, from the app's own log line, instead of guessing. Repeat every 6h until unlocked.
+case "$line" in
+  *"(locked by operator)"*) why="locked by hand"; why_long="Someone pressed Lock on ${URL} (the app log has the admin id)." ;;
+  *"(unlock expired)"*)     why="unlock expired"; why_long="The unlock period ran out." ;;
+  *"(unlock failed)"*)      why="unlock failed"; why_long="An unlock attempt failed (wrong key), which left it locked." ;;
+  *)                        why="restart"; why_long="CoinPay restarted or was redeployed and the unlock was not handed over." ;;
+esac
 last=$(cat "$S/locked" 2>/dev/null || echo 0)
 if [ $((now - last)) -ge 21600 ]; then
   echo "$now" > "$S/locked"
-  notify "CoinPay vault is LOCKED: payments are not forwarding" "CoinPay's operator vault is locked (it expired, or CoinPay was redeployed/restarted). Customer payments are NOT being forwarded to merchants until you unlock it.
+  notify "CoinPay vault is LOCKED (${why}): payments are not forwarding" "CoinPay's operator vault is locked. ${why_long} Customer payments are NOT being forwarded to merchants until you unlock it.
 
 Unlock now: ${URL}  (click the eye, type your password, Unlock, 7 days).
 
 This repeats every 6 hours until it is unlocked.
--- riotcoder (coinpay-vault-watch on dev2)"
+${SIG}"
 fi
