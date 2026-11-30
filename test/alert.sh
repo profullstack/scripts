@@ -19,9 +19,13 @@ cat >"$tmp/srv.py" <<'P'
 import http.server, json, sys
 class H(http.server.BaseHTTPRequestHandler):
     def reply(self):
-        ok = self.headers.get("X-API-Key") == "good"
+        key = self.headers.get("X-API-Key")
+        ok = key == "good"
         n = int(self.headers.get("Content-Length") or 0)
         if n: self.rfile.read(n)
+        if key == "locked":  # smshub's answer while its own key vault is locked
+            self.send_response(423); self.end_headers()
+            self.wfile.write(json.dumps({"error": "locked: your smshub key vault is locked."}).encode()); return
         body = {"alert": {"channels": ["call"]}, "note": "calling", "alerts": []} if ok else {"error": "Invalid API key"}
         self.send_response(200 if ok else 401); self.end_headers(); self.wfile.write(json.dumps(body).encode())
     do_GET = do_POST = reply
@@ -70,5 +74,22 @@ vrun --key v1 "vault up" && [ "$(stat -c %a "$tmp/home/.local/state/alert/smshub
 rm "$tmp/home/.local/bin/logicsrc"
 vrun --key v2 "vault down" && [ ! -s "$tmp/home/mail.out" ] && grep -q 'using cached smshub key' "$tmp/home/.local/state/alert/alert.log" \
   && ok "vault down: cached key still calls, no email" || bad "vault down: $(mailed)"
+
+# smshub up but refusing (423, its key vault locked): the alert is emailed over SMTP from the
+# riotcoder mailbox, never via Resend; ALERT_EMAIL_FALLBACK=0 suppresses that email.
+: >"$tmp/home/mail.out"; rm -f "$tmp/home/.local/state/alert/"*.last
+run locked --key l1 "vault locked" && mailed | grep -qx -- '-a' && mailed | grep -qx riotcoder && mailed | grep -qx smtp \
+  && ! mailed | grep -qx resend && mailed | grep -q 'vault locked' \
+  && ok "423: emailed from riotcoder over SMTP" || bad "423 email: $(mailed)"
+: >"$tmp/home/mail.out"
+HOME="$tmp/home" SMSHUB_ALERT_API_KEY=locked ALERT_EMAIL_FALLBACK=0 "$root/bin/alert" --key l2 "caller emailed" >/dev/null 2>&1; rc=$?
+[ $rc = 1 ] && [ ! -s "$tmp/home/mail.out" ] && ok "ALERT_EMAIL_FALLBACK=0: no email, exit 1" || bad "fallback off (rc $rc): $(mailed)"
+cat >"$tmp/home/.local/bin/mail" <<'M'
+#!/usr/bin/env bash
+echo "SMTP auth failed" >&2; exit 1
+M
+run locked --key l3 "mail down"; rc=$?
+[ $rc = 1 ] && grep -q 'email failed (riotcoder via smtp): SMTP auth failed' "$tmp/home/.local/state/alert/alert.log" \
+  && ok "mail failure: exit 1 and the reason is logged" || bad "mail failure (rc $rc)"
 
 exit $fails
