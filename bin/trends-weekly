@@ -1,0 +1,477 @@
+#!/usr/bin/env node
+// trends-weekly — one email a week: what the web is talking about more than last week,
+// collated from three places and read against what we sell, with the trends worth using on top.
+//
+//   trends-weekly --to you@example.com             build it and email it
+//   trends-weekly --dry-run                        build it, write it under the data dir, send nothing
+//   trends-weekly --no-ai                          skip the summary (sources and collation only)
+//   trends-weekly --no-page                        do not publish the web page
+//   trends-weekly --no-mail                        publish the page, send no email
+//
+// The recipient comes from --to or TRENDS_REPORT_TO (the crontab line sets it); nothing is
+// hard-coded here because this repo is public.
+//
+// Sources, each of which may fail on its own and is then named in the email:
+//   rssamp   https://rssamp.com/api/trending      independent blogs + news, last 7 days vs the 7 before
+//   nichedb  https://nichedb.dev/api/trending     NicheDB items, same method, plus collections that grew
+//   vidiq    https://vidiq.com/youtube-trending/  YouTube search topics rising this week (public page)
+//            https://vidiq.com/trending-keywords/ YouTube keywords by search-volume change (public page)
+//            https://vidiq.com/youtube-trends/    US trending videos right now (public page)
+//            The vidIQ pages are read from their server-rendered __NEXT_DATA__: no login, no credits.
+//
+// Collation: every term is normalised, and a term (or a phrase sharing its significant words)
+// seen in more than one source ranks first, because two independent crawls agreeing is the
+// signal. Each term is also checked against last week's run so the email can say what is new.
+//
+// Summary: @profullstack/ai-providers (installed into the data dir on first run): c0mpute
+// first, OpenAI then Anthropic as fallback (house rule). OPENAI_API_KEY and ANTHROPIC_API_KEY
+// come from the team vault profullstack-sharable-keys; c0mpute needs no key for one call a
+// week. If every model fails the email still goes, without the summary.
+//
+// Page: every run also writes the week as a page, with every past week archived under weeks/,
+// at https://dev.profullstack.com/~anthony/trends/ (~/public_html/trends) and links it from the
+// email. Same URL every week. noindex: it is for us, not for search engines. See publishPage
+// for the optional c0mpute hosting push.
+//
+// Mail: `mail send -a riotcoder --via smtp` (Forward Email). Not Resend: the stored Resend
+// key was revoked in 11-2026 and silently ate alerts (see bin/alert).
+
+import { execFileSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, hostname, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+process.env.PATH = [
+  join(homedir(), '.local/bin'),
+  join(homedir(), '.local/share/mise/shims'),
+  join(homedir(), '.bun/bin'),
+  '/usr/local/bin', '/usr/bin', '/bin',
+  process.env.PATH || '',
+].join(':');
+
+const DATA_DIR = process.env.TRENDS_WEEKLY_DATA || join(homedir(), '.local/share/trends-weekly');
+const MAIL_ACCOUNT = process.env.TRENDS_MAIL_ACCOUNT || 'riotcoder';
+const SITE_NAME = process.env.TRENDS_SITE_NAME || 'trends-weekly';
+// An honest UA, on purpose: rssamp sits behind CrawlProof, which answers a server sending a
+// browser UA with HTTP 402 (x402 paywall for disguised crawlers). vidIQ is fine with this one.
+const UA = 'trends-weekly/1.0 (+https://github.com/profullstack/scripts)';
+
+const args = process.argv.slice(2);
+const flag = (name) => args.includes(name);
+const opt = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined; };
+const DRY = flag('--dry-run');
+const NO_AI = flag('--no-ai');
+const NO_PAGE = flag('--no-page');
+const NO_MAIL = flag('--no-mail');
+const TO = (opt('--to') || process.env.TRENDS_REPORT_TO || '').split(',').map((s) => s.trim()).filter(Boolean);
+
+const TODAY = new Date().toISOString().slice(0, 10);
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+const num = (n) => (n == null || Number.isNaN(Number(n)) ? '' : Number(n).toLocaleString('en-US'));
+const pct = (n) => (n == null ? '' : `+${num(Math.round(n))}%`);
+
+// What we sell, so the summary can say "use this for X". Short on purpose: the model only needs
+// enough to map a trend to a product, and a long list drowns the trends.
+const WHAT_WE_DO = `Profullstack builds and sells, in four niches: hardware/GPU rental and compute
+(c0mpute.com peer GPU network, rent-a-desktop/box/builder, r4ck.com server price search), security
+(ThreatCrush scanning/firewall/reputation, CrawlProof bot protection), sales (OutreachGraph outreach,
+myna social posting, ugig.net gigs, agenticjobs), and automation/AI agents (MCP servers, CLIs, W3BS
+agent desktop layer, AI tooling). Also: CoinPay crypto payments, NicheDB real-time public data,
+RSSAmp feed directory, p0dcasters podcasts, pit.world search, small-web sites and games. Audience:
+developers, indie hackers, small businesses, security folks.`;
+
+// ---------------------------------------------------------------- secrets
+
+function parseEnv(txt) {
+  const out = {};
+  for (const line of txt.split('\n')) {
+    const m = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/);
+    if (!m) continue;
+    let v = m[2];
+    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+    out[m[1]] = v;
+  }
+  return out;
+}
+
+const vaults = {};
+function vault(name) {
+  if (vaults[name]) return vaults[name];
+  vaults[name] = {};
+  const dir = mkdtempSync(join(tmpdir(), 'trends-weekly-'));
+  try {
+    execFileSync('logicsrc', ['teams', 'pull', 'profullstack', name, 'prod', '--env', join(dir, 'env')], { stdio: 'ignore', timeout: 60_000 });
+    vaults[name] = parseEnv(readFileSync(join(dir, 'env'), 'utf8'));
+  } catch {} finally { rmSync(dir, { recursive: true, force: true }); }
+  return vaults[name];
+}
+const secret = (k, from = 'profullstack-sharable-keys') => process.env[k] || vault(from)[k];
+// Where each fallback key is pulled from. As of 12-2026 the shared-keys vault holds a dead
+// Anthropic key and an expired OpenAI one; the live Anthropic key is the one in c0mpute--prod.
+const KEY_VAULTS = {
+  ANTHROPIC_API_KEY: process.env.TRENDS_ANTHROPIC_VAULT || 'c0mpute',
+  OPENAI_API_KEY: process.env.TRENDS_OPENAI_VAULT || 'profullstack-sharable-keys',
+};
+
+// ---------------------------------------------------------------- sources
+
+async function get(url, { json = true, timeout = 45_000 } = {}) {
+  const r = await fetch(url, {
+    headers: { 'user-agent': UA, accept: json ? 'application/json' : 'text/html' },
+    redirect: 'follow',
+    signal: AbortSignal.timeout(timeout),
+  });
+  if (!r.ok) throw new Error(`${url} answered HTTP ${r.status}`);
+  return json ? r.json() : r.text();
+}
+
+/** rssamp and nichedb share one contract: {window_days, generated_at, documents, topics[]}. */
+async function houseTrending(base, name) {
+  const j = await get(`${base}/api/trending?window=7&limit=100`);
+  if (!Array.isArray(j.topics)) throw new Error(`${name}: no topics array`);
+  return {
+    name,
+    url: `${base}/trending`,
+    note: `${num(j.documents)} ${name === 'rssamp' ? 'feeds' : 'sources'} counted, ${j.window_days}d vs the ${j.window_days}d before`,
+    generatedAt: j.generated_at,
+    topics: j.topics.map((t) => ({ term: t.topic, score: t.score, detail: `${num(t.count)} now, ${num(t.prior_count)} before` })),
+    collections: Array.isArray(j.collections) ? j.collections : [],
+  };
+}
+
+function nextData(html, page) {
+  const m = html.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
+  if (!m) throw new Error(`no __NEXT_DATA__ on ${page} (page layout changed?)`);
+  return JSON.parse(m[1]).props?.pageProps ?? {};
+}
+
+async function vidiq() {
+  const page = async (p) => nextData(await get(`https://vidiq.com/${p}/`, { json: false }), p);
+  const [topicsP, keywordsP, videosP] = await Promise.allSettled([page('youtube-trending'), page('trending-keywords'), page('youtube-trends')]);
+  const out = { name: 'vidiq', url: 'https://vidiq.com/youtube-trending/', topics: [], keywords: [], videos: [], problems: [] };
+
+  if (topicsP.status === 'fulfilled') {
+    const snaps = topicsP.value.trendingData?.snapshots ?? {};
+    const week = snaps.week?.trends ?? snaps.today?.trends ?? [];
+    out.topics = week.map((t) => ({
+      term: t.keyword,
+      score: t.percentChange,
+      detail: `${pct(t.percentChange)} search growth, ~${num(t.estimatedMonthlySearch)}/mo, competition ${t.competition}, opportunity ${t.opportunity}`,
+    }));
+  } else out.problems.push(`topics (${topicsP.reason?.message})`);
+
+  if (keywordsP.status === 'fulfilled') {
+    out.keywords = (keywordsP.value.snapshot?.keywords ?? []).slice(0, 40).map((k) => ({
+      term: k.keyword,
+      score: k.searchVolumeChange,
+      detail: `search volume +${num(k.searchVolumeChange)}, ~${num(Math.round(k.averageViewsPerHour))} views/hr`,
+    }));
+  } else out.problems.push(`keywords (${keywordsP.reason?.message})`);
+
+  if (videosP.status === 'fulfilled') {
+    // 26 Howto & Style, 27 Education, 28 Science & Technology: where our audience watches.
+    const ours = new Set(['26', '27', '28']);
+    out.videos = (videosP.value.snapshot?.videos ?? []).map((v) => ({
+      title: v.title, channel: v.channelTitle, rank: v.rank, category: v.categoryId,
+      url: `https://www.youtube.com/watch?v=${v.videoId}`, ours: ours.has(String(v.categoryId)),
+    }));
+  } else out.problems.push(`videos (${videosP.reason?.message})`);
+
+  if (!out.topics.length && !out.keywords.length && !out.videos.length) throw new Error(`nothing readable (${out.problems.join('; ')})`);
+  out.note = `${out.topics.length} rising topics this week, top ${out.keywords.length} keywords, ${out.videos.length} US trending videos`;
+  return out;
+}
+
+// ---------------------------------------------------------------- collation
+
+const STOP = new Set('the a an of and or to in on for with at by from is are was new vs how what why who best top 2026 2027 video official trailer full live news'.split(' '));
+const norm = (s) => String(s ?? '').toLowerCase().replace(/[^a-z0-9+#.]/g, ' ').replace(/\s+/g, ' ').trim();
+const sig = (s) => norm(s).split(' ').filter((w) => w.length >= 3 && !STOP.has(w));
+
+// One shared word is enough when either side is a single word ("rust" + "rust 2.0"); longer
+// phrases need two words in common, so "golden globe" does not swallow "golden retriever" and
+// "canada india" does not swallow "india vs sa highlights".
+function sharesPhrase(g, words) {
+  const shared = words.filter((w) => g.words.has(w)).length;
+  if (!shared || !words.some((w) => w.length >= 4 && g.words.has(w))) return false;
+  return g.words.size <= 1 || words.length <= 1 || shared >= 2;
+}
+
+/**
+ * Merges every source's ranked terms into one list. A term's weight in its own source is
+ * 1 - rank/len (top = 1), so sources of different lengths and score scales compare; a topic
+ * carried by two sources sums both, then gets a 1.5x bonus for the agreement.
+ */
+function collate(lists) {
+  const groups = [];
+  for (const { source, items } of lists) {
+    items.forEach((it, i) => {
+      const words = sig(it.term);
+      if (!words.length) return;
+      const weight = 1 - i / Math.max(items.length, 1);
+      const key = norm(it.term);
+      const hit = groups.find((g) => g.key === key || sharesPhrase(g, words));
+      const g = hit ?? { key, term: it.term, words: new Set(), sources: new Map() };
+      words.forEach((w) => g.words.add(w));
+      if (!g.sources.has(source) || g.sources.get(source).weight < weight) g.sources.set(source, { weight, detail: it.detail });
+      if (!hit) groups.push(g);
+    });
+  }
+  for (const g of groups) {
+    const total = [...g.sources.values()].reduce((n, s) => n + s.weight, 0);
+    const kinds = new Set([...g.sources.keys()].map((s) => s.replace(/-kw$/, '')));
+    g.cross = kinds.size > 1;
+    g.score = Math.round(total * (g.cross ? 1.5 : 1) * 1000) / 1000;
+  }
+  return groups.sort((a, b) => b.score - a.score);
+}
+
+function lastWeek() {
+  const dir = join(DATA_DIR, 'weeks');
+  if (!existsSync(dir)) return new Set();
+  const files = readdirSync(dir).filter((f) => f.endsWith('.json') && !f.startsWith(TODAY)).sort();
+  if (!files.length) return new Set();
+  try { return new Set(JSON.parse(readFileSync(join(dir, files.at(-1)), 'utf8')).terms ?? []); } catch { return new Set(); }
+}
+
+// ---------------------------------------------------------------- summary
+
+async function loadAi() {
+  const dir = join(DATA_DIR, 'node');
+  const root = join(dir, 'node_modules/@profullstack/ai-providers');
+  if (!existsSync(join(root, 'package.json'))) {
+    mkdirSync(dir, { recursive: true });
+    execFileSync('npm', ['i', '--silent', '--no-audit', '--no-fund', '--prefix', dir, '@profullstack/ai-providers@^0.3'], { stdio: 'ignore', timeout: 180_000 });
+  }
+  const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+  const dot = typeof pkg.exports === 'string' ? pkg.exports : pkg.exports?.['.'];
+  const main = (typeof dot === 'string' ? dot : dot?.import ?? dot?.default) ?? pkg.module ?? pkg.main ?? 'index.js';
+  return import(pathToFileURL(join(root, main)).href);
+}
+
+async function summarize(groups, sources) {
+  for (const [k, from] of Object.entries(KEY_VAULTS)) {
+    const v = secret(k, from);
+    if (v) process.env[k] = v;
+  }
+  // c0mpute's free tier (no key, 10 calls a day) serves 4B-and-under models; its default first
+  // model is GPU-only and paid. A free slot can queue for minutes, so give it three, then fall
+  // back. Nobody is waiting on a weekly cron, but the run should still finish.
+  process.env.C0MPUTE_MODELS ||= 'qwen3:4b,gemma3:4b,huihui_ai/qwen3.5-abliterated:4b';
+  process.env.C0MPUTE_TIMEOUT_MS ||= '180000';
+  process.env.C0MPUTE_STALL_MS ||= '170000';
+  const { generateText } = await loadAi();
+
+  const lines = groups.slice(0, 60).map((g) => `- ${g.term}${g.cross ? ' [MULTI-SOURCE]' : ''}: ${[...g.sources].map(([s, v]) => `${s} (${v.detail})`).join('; ')}`);
+  const vids = (sources.vidiq?.videos ?? []).filter((v) => v.ours).slice(0, 10).map((v) => `- "${v.title}" (${v.channel}, #${v.rank})`);
+  const colls = (sources.nichedb?.collections ?? []).slice(0, 10).map((c) => `- ${c.slug}: ${num(c.items)} items vs ${num(c.prior_items)} before`);
+
+  const system = `You are a sharp market analyst writing a weekly memo for a solo founder. ${WHAT_WE_DO}
+Be concrete and skeptical. Most trending terms are celebrity, sports and crime news: ignore those
+unless there is a real angle for our products. Never invent numbers; quote the ones given. No em dashes.`;
+  const user = `Collated trending terms this week (rank order; MULTI-SOURCE = seen by more than one independent crawl):
+${lines.join('\n')}
+
+US trending YouTube videos in tech/education/howto:
+${vids.join('\n') || '- none'}
+
+NicheDB collections that grew most:
+${colls.join('\n') || '- none'}
+
+Write the memo in this exact plain-text format:
+HEADLINE: <one sentence: the single most useful trend for us this week>
+
+USE THESE:
+1. <trend> - <why it matters, citing the source numbers> -> <exactly what we do: which product, a post/video/landing page angle, or a feature>
+(5 to 8 items, best first)
+
+WATCH:
+- <trend> - <one line> (2 to 4 items: rising but no clear play yet)
+
+SKIP:
+<one line naming the biggest noise topics we should ignore>`;
+  mkdirSync(join(DATA_DIR, 'out'), { recursive: true });
+  writeFileSync(join(DATA_DIR, 'out', 'prompt.txt'), `${system}\n\n----\n\n${user}`);
+  const { text, provider, model } = await generateText({ system, user, maxTokens: 8000 }); // Haiku 5.5 thinks first: at 2500 it spent 2371 on thinking and returned no text
+  const out = String(text ?? '').replace(/<think>[\s\S]*?<\/think>/g, '').replace(/—/g, ' - ').trim();
+  if (!/USE THESE/i.test(out)) throw new Error(`${provider} returned no memo`);
+  return { text: out, provider, model };
+}
+
+// ---------------------------------------------------------------- render
+
+function memoHtml(text) {
+  return text.split('\n').map((l) => {
+    const t = l.trim().replace(/^\*\*|\*\*$/g, '');
+    if (!t) return '';
+    const h = t.match(/^(HEADLINE|USE THESE|WATCH|SKIP):?\s*(.*)$/);
+    if (h) return h[1] === 'HEADLINE'
+      ? `<p style="font-size:17px;font-weight:600;margin:0 0 14px">${esc(h[2])}</p>`
+      : `<h3 style="margin:18px 0 6px;font-size:13px;letter-spacing:.06em;color:#555">${esc(h[1])}</h3>${h[2] ? `<p style="margin:0 0 6px">${esc(h[2])}</p>` : ''}`;
+    return `<p style="margin:0 0 8px">${esc(t).replace(/ -&gt; /g, ' &rarr; ')}</p>`;
+  }).join('\n');
+}
+
+const SOURCE_LABEL = { rssamp: 'RSSAmp', nichedb: 'NicheDB', vidiq: 'vidIQ topics', 'vidiq-kw': 'vidIQ keywords' };
+
+function renderHtml({ groups, sources, memo, fresh, problems, pageUrl = null, archive = null }) {
+  const cell = 'padding:5px 8px;border-bottom:1px solid #eee;vertical-align:top';
+  const badge = (bg, fg, t) => ` <span style="background:${bg};color:${fg};border-radius:3px;padding:0 4px;font-size:11px">${t}</span>`;
+  const top = groups.slice(0, 30).map((g, i) => `<tr>
+    <td style="${cell};color:#888">${i + 1}</td>
+    <td style="${cell}"><b>${esc(g.term)}</b>${g.cross ? badge('#e6f4ea', '#137333', 'multi-source') : ''}${fresh.has(g.key) ? badge('#e8f0fe', '#1a56db', 'new') : ''}</td>
+    <td style="${cell};font-size:12px;color:#555">${[...g.sources].map(([s, v]) => `${esc(SOURCE_LABEL[s] || s)}: ${esc(v.detail)}`).join('<br>')}</td></tr>`).join('');
+
+  const vids = (sources.vidiq?.videos ?? []).filter((v) => v.ours).slice(0, 8)
+    .map((v) => `<li><a href="${esc(v.url)}">${esc(v.title)}</a> <span style="color:#888">${esc(v.channel)}, #${v.rank}</span></li>`).join('');
+  const colls = (sources.nichedb?.collections ?? []).slice(0, 8)
+    .map((c) => `<li>${esc(c.slug)}: ${num(c.items)} items (was ${num(c.prior_items)})</li>`).join('');
+  const srcs = Object.values(sources).filter(Boolean).map((s) => `<li><a href="${esc(s.url)}">${esc(s.name)}</a>: ${esc(s.note)}</li>`).join('');
+
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>Trends this week · ${esc(TODAY)}</title></head><body style="font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.45;color:#1a1a1a;max-width:760px;margin:0 auto;padding:16px">
+<h2 style="margin:0 0 4px">Trends this week</h2>
+<p style="margin:0 0 18px;color:#777;font-size:12px">${esc(TODAY)} · RSSAmp + NicheDB + vidIQ, last 7 days vs the 7 before${pageUrl ? ` · <a href="${esc(pageUrl)}">open as a page</a>` : ''}</p>
+${memo ? `<div style="border-left:3px solid #1a56db;padding:4px 0 4px 14px;margin-bottom:22px">${memoHtml(memo.text)}<p style="color:#999;font-size:11px;margin:10px 0 0">summary by ${esc(memo.provider)} ${esc(memo.model || '')}</p></div>` : '<p style="color:#b45309">No summary this week: every model failed. The collated list is below.</p>'}
+<h3 style="margin:0 0 6px">Collated top 30</h3>
+<table style="border-collapse:collapse;width:100%">${top}</table>
+${vids ? `<h3 style="margin:22px 0 6px">Trending on YouTube in tech, education, how-to (US)</h3><ul style="margin:0;padding-left:18px">${vids}</ul>` : ''}
+${colls ? `<h3 style="margin:22px 0 6px">NicheDB collections growing fastest</h3><ul style="margin:0;padding-left:18px">${colls}</ul>` : ''}
+<h3 style="margin:22px 0 6px;font-size:13px;color:#555">Sources</h3><ul style="margin:0;padding-left:18px;font-size:12px;color:#555">${srcs}</ul>
+${problems.length ? `<p style="color:#b45309;font-size:12px">Not this week: ${esc(problems.join('; '))}</p>` : ''}
+${archive?.length ? `<h3 style="margin:22px 0 6px;font-size:13px;color:#555">Past weeks</h3><ul style="margin:0;padding-left:18px;font-size:12px">${archive.map((d) => `<li><a href="weeks/${esc(d)}.html">${esc(d)}</a></li>`).join('')}</ul>` : ''}
+<p style="color:#aaa;font-size:11px;margin-top:22px">trends-weekly on ${esc(hostname())} (profullstack/scripts)</p>
+</body></html>`;
+}
+
+function renderText({ groups, memo, fresh, problems }) {
+  const out = [`Trends this week, ${TODAY}`, ''];
+  out.push(memo ? memo.text : '(no summary: every model failed)', '', 'Collated top 30:');
+  groups.slice(0, 30).forEach((g, i) => out.push(`${i + 1}. ${g.term}${g.cross ? ' [multi-source]' : ''}${fresh.has(g.key) ? ' [new]' : ''} - ${[...g.sources].map(([s, v]) => `${SOURCE_LABEL[s] || s}: ${v.detail}`).join('; ')}`));
+  if (problems.length) out.push('', `Not this week: ${problems.join('; ')}`);
+  return out.join('\n');
+}
+
+function subjectLine(memo, groups) {
+  const head = memo?.text.match(/^\**HEADLINE:?\**\s*(.+)$/m)?.[1];
+  const s = head || `Top: ${groups.slice(0, 3).map((g) => g.term).join(', ')}`;
+  return `Trends weekly: ${s.length > 110 ? `${s.slice(0, 107)}...` : s}`;
+}
+
+// ---------------------------------------------------------------- main
+
+/**
+ * Writes this week into the site folder (index.html + weeks/<day>.html). By default the folder
+ * is ~/public_html/trends, served at https://dev.profullstack.com/~anthony/trends/: one stable
+ * URL, no quota. Returns the page URL.
+ *
+ * With TRENDS_C0MPUTE_PUSH=1 it is also pushed to c0mpute hosting (POST /api/v1/hosting/pushes,
+ * cloud node, inline files) and that URL is returned once live. Off by default because the
+ * cloud node allows 5 sites per account and they were all taken on 2026-12-14, and
+ * `c0mpute hosting publish` stores the site locally first, which refuses on a full disk.
+ */
+async function publishPage(r) {
+  const site = process.env.TRENDS_SITE_DIR || join(homedir(), 'public_html', 'trends');
+  const pageBase = process.env.TRENDS_PAGE_URL || 'https://dev.profullstack.com/~anthony/trends/';
+  mkdirSync(join(site, 'weeks'), { recursive: true, mode: 0o755 });
+  const put = (f, body) => { writeFileSync(f, body); chmodSync(f, 0o644); };
+  put(join(site, 'weeks', `${TODAY}.html`), renderHtml(r));
+  const weeks = readdirSync(join(site, 'weeks')).filter((f) => f.endsWith('.html')).map((f) => f.slice(0, -5)).sort().reverse();
+  put(join(site, 'index.html'), renderHtml({ ...r, archive: weeks }));
+  chmodSync(site, 0o755); chmodSync(join(site, 'weeks'), 0o755);
+  if (process.env.TRENDS_C0MPUTE_PUSH !== '1') return pageBase;
+  return pushC0mpute(site, weeks.slice(0, 26));
+}
+
+async function pushC0mpute(site, weeks) {
+  const key = process.env.C0MPUTE_HOSTING_KEY || (() => {
+    try { return JSON.parse(readFileSync(join(homedir(), '.c0mpute', 'chat.json'), 'utf8')).key; } catch { return null; }
+  })();
+  if (!key) throw new Error('no c0mpute API key (C0MPUTE_HOSTING_KEY or ~/.c0mpute/chat.json, `c0mpute chat login`)');
+  const api = process.env.C0MPUTE_SITE || 'https://c0mpute.com';
+  const headers = { authorization: `Bearer ${key}`, 'content-type': 'application/json', 'user-agent': UA };
+  const files = [
+    { path: 'index.html', type: 'text/html', text: readFileSync(join(site, 'index.html'), 'utf8') },
+    ...weeks.map((d) => ({ path: `weeks/${d}.html`, type: 'text/html', text: readFileSync(join(site, 'weeks', `${d}.html`), 'utf8') })),
+  ];
+  const res = await fetch(`${api}/api/v1/hosting/pushes`, { method: 'POST', headers, body: JSON.stringify({ name: SITE_NAME, node: 'cloud', files }), signal: AbortSignal.timeout(60_000) });
+  const j = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(`hosting push HTTP ${res.status}: ${JSON.stringify(j).slice(0, 200)}`);
+  const until = Date.now() + 10 * 60_000;
+  for (let push = j.push; Date.now() < until; ) {
+    if (push?.status === 'live' && push.url) return push.url;
+    if (push?.error) throw new Error(`hosting push failed: ${push.error}`);
+    await new Promise((ok) => setTimeout(ok, 10_000));
+    const s = await fetch(`${api}/api/v1/hosting/pushes/${SITE_NAME}`, { headers, signal: AbortSignal.timeout(30_000) });
+    push = (await s.json().catch(() => ({}))).push;
+  }
+  throw new Error('hosting push not live after 10 minutes');
+}
+
+function send(subject, html, text) {
+  const dir = mkdtempSync(join(tmpdir(), 'trends-weekly-mail-'));
+  try {
+    writeFileSync(join(dir, 'b.html'), html);
+    writeFileSync(join(dir, 'b.txt'), text);
+    const env = { ...process.env };
+    delete env.RESEND_API_KEY;
+    return execFileSync('mail', ['send', '-a', MAIL_ACCOUNT, '--via', 'smtp', '--to', TO.join(','), '--subject', subject, '--file', join(dir, 'b.txt'), '--html', join(dir, 'b.html')], {
+      encoding: 'utf8', timeout: 120_000, env,
+    }).trim();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+async function main() {
+  const t0 = Date.now();
+  if (!DRY && !NO_MAIL && !TO.length) throw new Error('no recipient: pass --to or set TRENDS_REPORT_TO');
+  const problems = [];
+  const settle = async (name, fn) => { try { return await fn(); } catch (e) { problems.push(`${name} (${String(e.message).slice(0, 400)})`); return null; } };
+  const [rssamp, nichedb, vq] = await Promise.all([
+    settle('rssamp', () => houseTrending('https://rssamp.com', 'rssamp')),
+    settle('nichedb', () => houseTrending('https://nichedb.dev', 'nichedb')),
+    settle('vidiq', vidiq),
+  ]);
+  if (vq?.problems?.length) problems.push(...vq.problems.map((p) => `vidiq ${p}`));
+  const sources = { rssamp, nichedb, vidiq: vq };
+  if (!rssamp && !nichedb && !vq) throw new Error(`no source answered:\n  ${problems.join('\n  ')}`);
+
+  const groups = collate([
+    { source: 'rssamp', items: rssamp?.topics ?? [] },
+    { source: 'nichedb', items: nichedb?.topics ?? [] },
+    { source: 'vidiq', items: vq?.topics ?? [] },
+    { source: 'vidiq-kw', items: vq?.keywords ?? [] },
+  ]);
+  const before = lastWeek();
+  const fresh = new Set(before.size ? groups.filter((g) => !before.has(g.key)).map((g) => g.key) : []);
+
+  const memo = NO_AI ? null : await settle('summary', () => summarize(groups, sources));
+
+  const r = { groups, sources, memo, fresh, problems };
+  const pageUrl = DRY || NO_PAGE ? null : await settle('page', () => publishPage(r));
+  const html = renderHtml({ ...r, pageUrl }), text = renderText(r) + (pageUrl ? `\n\nPage: ${pageUrl}` : ''), subject = subjectLine(memo, groups);
+
+  mkdirSync(join(DATA_DIR, 'weeks'), { recursive: true });
+  mkdirSync(join(DATA_DIR, 'out'), { recursive: true });
+  writeFileSync(join(DATA_DIR, 'out', 'latest.html'), html);
+  writeFileSync(join(DATA_DIR, 'out', 'latest.txt'), text);
+
+  if (DRY) {
+    console.log(text);
+    console.log(`\ndry run · subject: ${subject} · wrote ${join(DATA_DIR, 'out', 'latest.html')} · ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+    return;
+  }
+  if (NO_MAIL) { console.log(`page: ${pageUrl ?? 'not published'} (no mail)`); return; }
+  const out = send(subject, html, text);
+  writeFileSync(join(DATA_DIR, 'weeks', `${TODAY}.json`), JSON.stringify({ terms: groups.slice(0, 100).map((g) => g.key), memo: memo?.text ?? null, problems }));
+  console.log(`page: ${pageUrl ?? 'not published'}`);
+  console.log(`sent to ${TO.length} recipient(s): ${subject} (${((Date.now() - t0) / 1000).toFixed(1)}s) ${out.slice(0, 200)}`);
+}
+
+main().catch((e) => {
+  const msg = String(e?.stack || e);
+  console.error(`trends-weekly: ${msg}`);
+  if (!DRY) {
+    try { execFileSync('alert', ['--key', 'trends-weekly', '--every', '24h', `trends-weekly failed: ${String(e?.message || e).slice(0, 140)}`], { stdio: 'ignore', timeout: 60_000 }); } catch {}
+  }
+  process.exit(1);
+});
