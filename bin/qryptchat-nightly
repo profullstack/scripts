@@ -1,0 +1,411 @@
+#!/usr/bin/env node
+// qryptchat-nightly — one email a night: qrypt.chat stats for yesterday (UTC). Accounts (people,
+// agents, anonymous), sign-ins, messages and who sent them, new chats, phone calls and top-ups,
+// qc CLI logins, passkeys, npm downloads of the qc client and traffic, with the last 7 days beside
+// them.
+//
+//   qryptchat-nightly                    send the report for yesterday (UTC)
+//   qryptchat-nightly --dry-run          build it, write it under the data dir, send nothing
+//   qryptchat-nightly --day 2026-12-01   report a specific UTC day
+//   qryptchat-nightly --to a@b.com,c@d   someone else (default anthony@ + preshy@profullstack.com)
+//
+// Sources, each of which may fail on its own and is then named in the email:
+//   db       the qrypt-chat-supabase-db container on dev2 (apps.buffalo), read-only, through
+//            `docker exec ... psql`. Counts only: messages are end-to-end encrypted and no content,
+//            phone number, name or address is read. Run it on dev2 (or set QC_DB_SSH=user@host to
+//            run the docker exec over ssh).
+//   npm      api.npmjs.org daily downloads of @profullstack/qryptchat (the qc terminal client).
+//   traffic  the CrawlProof tracker rollups of qrypt.chat (CRAWLPROOF_DB_URL).
+// Secrets: RESEND_API_KEY and CRAWLPROOF_DB_URL from the team vault fleet-nightly--prod.
+
+import { execFile, execFileSync } from 'node:child_process';
+import { mkdirSync, readFileSync, writeFileSync, existsSync, rmSync, mkdtempSync } from 'node:fs';
+import { homedir, hostname, tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+process.env.PATH = [
+  join(homedir(), '.local/bin'),
+  join(homedir(), '.local/share/mise/shims'),
+  join(homedir(), '.bun/bin'),
+  '/usr/local/bin', '/usr/bin', '/bin',
+  process.env.PATH || '',
+].join(':');
+
+const DATA_DIR = process.env.QC_NIGHTLY_DATA || join(homedir(), '.local/share/qryptchat-nightly');
+const SITE = process.env.QC_SITE || 'https://qrypt.chat';
+const DB_CONTAINER = process.env.QC_DB_CONTAINER || 'qrypt-chat-supabase-db';
+const DB_SSH = process.env.QC_DB_SSH || '';
+const NPM_PKG = '@profullstack/qryptchat';
+const DEFAULT_FROM = 'QryptChat nightly <pulse@profullstack.com>';
+const DEFAULT_TO = 'anthony@profullstack.com,preshy@profullstack.com';
+const STRIP_DAYS = 7;
+
+const args = process.argv.slice(2);
+const flag = (name) => args.includes(name);
+const opt = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined; };
+const DRY = flag('--dry-run');
+const TO = (opt('--to') || process.env.QC_REPORT_TO || DEFAULT_TO).split(',').map((s) => s.trim()).filter(Boolean);
+const FROM = process.env.QC_REPORT_FROM || DEFAULT_FROM;
+
+const isoDay = (d) => d.toISOString().slice(0, 10);
+const addDays = (iso, k) => isoDay(new Date(Date.parse(`${iso}T00:00:00Z`) + k * 86_400_000));
+const dayLabel = (iso, withYear = false) => {
+  const d = new Date(`${iso}T00:00:00Z`);
+  const part = (o) => d.toLocaleDateString('en-US', { timeZone: 'UTC', ...o });
+  return `${part({ weekday: 'short' })} ${part({ month: 'short' })} ${part({ day: 'numeric' })}${withYear ? `, ${part({ year: 'numeric' })}` : ''}`;
+};
+const DAY = opt('--day') || addDays(isoDay(new Date()), -1);
+if (!/^\d{4}-\d{2}-\d{2}$/.test(DAY)) throw new Error(`--day wants YYYY-MM-DD, got ${DAY}`);
+const PREV = addDays(DAY, -1);
+const DAYS = Array.from({ length: STRIP_DAYS }, (_, i) => addDays(DAY, i - STRIP_DAYS + 1));
+const FROM30 = addDays(DAY, -29);
+
+const run = (cmd, argv, opts = {}) => new Promise((resolve, reject) => {
+  const child = execFile(cmd, argv, { maxBuffer: 64 << 20, timeout: opts.timeout || 120_000, env: { ...process.env, ...opts.env } }, (err, out, errOut) =>
+    err ? reject(new Error(`${cmd}: ${(errOut || err.message).trim().split('\n').slice(-3).join(' ')}`)) : resolve(out));
+  if (opts.input !== undefined) { child.stdin.end(opts.input); }
+});
+
+function parseEnv(text) {
+  const out = {};
+  for (const line of text.split('\n')) {
+    const m = /^\s*(?:export\s+)?([A-Z0-9_]+)\s*=\s*(.*)\s*$/.exec(line);
+    if (!m) continue;
+    let v = m[2];
+    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+    out[m[1]] = v;
+  }
+  return out;
+}
+
+const vaults = {};
+function vault(name) {
+  if (vaults[name]) return vaults[name];
+  vaults[name] = {};
+  const dir = mkdtempSync(join(tmpdir(), 'qryptchat-nightly-'));
+  try {
+    execFileSync('logicsrc', ['teams', 'pull', 'profullstack', name, 'prod', '--env', join(dir, 'env')], { stdio: 'ignore', timeout: 60_000 });
+    vaults[name] = parseEnv(readFileSync(join(dir, 'env'), 'utf8'));
+  } catch {} finally { rmSync(dir, { recursive: true, force: true }); }
+  return vaults[name];
+}
+const secret = (k, from = 'fleet-nightly') => process.env[k] || vault(from)[k];
+
+function resendKey() {
+  const k = secret('RESEND_API_KEY');
+  if (k) return k;
+  const f = join(homedir(), '.config/logicsrc/shell.env');
+  return existsSync(f) ? parseEnv(readFileSync(f, 'utf8')).RESEND_API_KEY : undefined;
+}
+
+/** Named read-only queries against one Postgres, through Bun's client. */
+async function pg(url, queries) {
+  const script = `
+    import { SQL } from "bun";
+    const sql = new SQL(process.env.DBURL);
+    await sql.unsafe("set session characteristics as transaction read only");
+    const [ro] = await sql.unsafe("show transaction_read_only");
+    if (ro.transaction_read_only !== "on") throw new Error("not read-only");
+    const qs = JSON.parse(process.env.QUERIES), out = {};
+    for (const [k, q] of Object.entries(qs)) out[k] = await sql.unsafe(q.sql, q.params || []);
+    console.log(JSON.stringify(out));
+    await sql.close();`;
+  const out = await run('bun', ['-e', script], { env: { DBURL: url, QUERIES: JSON.stringify(queries) }, timeout: 90_000 });
+  return JSON.parse(out.trim().split('\n').pop());
+}
+
+const sum = (xs, f = (x) => x) => xs.reduce((a, x) => a + (Number(f(x)) || 0), 0);
+
+// ---------------------------------------------------------------- sources
+
+/**
+ * qrypt.chat's own counts, one JSON object per day of the strip (plus the day before) and a
+ * totals object, built in a single read-only psql session inside the db container.
+ */
+async function db() {
+  // The strip needs every day of the week plus the day before it.
+  const from = addDays(DAY, -STRIP_DAYS), to = DAY;
+  const sqlText = `
+begin transaction read only;
+with d as (select g::date as day from generate_series('${from}'::date, '${to}'::date, '1 day') g),
+per as (
+  select d.day, json_build_object(
+    'signups',      (select count(*) from auth.users where created_at::date = d.day and not coalesce(is_anonymous, false)),
+    'anonymous',    (select count(*) from auth.users where created_at::date = d.day and coalesce(is_anonymous, false)),
+    'logins',       (select count(*) from auth.audit_log_entries where created_at::date = d.day and payload->>'action' = 'login'),
+    'signInUsers',  (select count(distinct payload->>'actor_id') from auth.audit_log_entries where created_at::date = d.day and payload->>'action' in ('login','token_refreshed')),
+    'newProfiles',  (select count(*) from public.users where created_at::date = d.day and coalesce(account_type,'') <> 'agent'),
+    'newAgents',    (select count(*) from public.users where created_at::date = d.day and account_type = 'agent'),
+    'messages',     (select count(*) from public.messages where created_at::date = d.day),
+    'msgHuman',     (select count(*) from public.messages m join public.users u on u.id = m.sender_id where m.created_at::date = d.day and coalesce(u.account_type,'') <> 'agent'),
+    'msgAgent',     (select count(*) from public.messages m join public.users u on u.id = m.sender_id where m.created_at::date = d.day and u.account_type = 'agent'),
+    'senders',      (select count(distinct m.sender_id) from public.messages m join public.users u on u.id = m.sender_id where m.created_at::date = d.day and coalesce(u.account_type,'') <> 'agent'),
+    'activeChats',  (select count(distinct conversation_id) from public.messages where created_at::date = d.day),
+    'newChats',     (select count(*) from public.conversations where created_at::date = d.day and type <> 'note_to_self'),
+    'newDirect',    (select count(*) from public.conversations where created_at::date = d.day and type = 'direct'),
+    'newGroups',    (select count(*) from public.conversations where created_at::date = d.day and type in ('group','room')),
+    'calls',        (select count(*) from public.phone_calls where created_at::date = d.day),
+    'callSeconds',  (select coalesce(sum(billed_seconds),0) from public.phone_calls where created_at::date = d.day),
+    'callChargedUsd', (select coalesce(sum(charged_micros),0)/1e6 from public.phone_calls where created_at::date = d.day),
+    'callCostUsd',  (select coalesce(sum(carrier_cost_micros),0)/1e6 from public.phone_calls where created_at::date = d.day),
+    'agentCallEvents', (select count(distinct session_id) from public.phone_agent_events where created_at::date = d.day),
+    'topupsPaid',   (select count(*) from public.phone_topups where paid_at::date = d.day and status = 'paid'),
+    'topupsUsd',    (select coalesce(sum(amount_cents),0)/100.0 from public.phone_topups where paid_at::date = d.day and status = 'paid'),
+    'topupsOpened', (select count(*) from public.phone_topups where created_at::date = d.day),
+    'cliLogins',    (select count(*) from public.cli_auth_codes where consumed_at::date = d.day),
+    'passkeys',     (select count(*) from public.webauthn_credentials where created_at::date = d.day),
+    'agentInvites', (select count(*) from public.agent_invites where created_at::date = d.day),
+    'blogPosts',    (select count(*) from public.blog_posts where published_at::date = d.day)
+  ) j from d
+)
+select json_build_object(
+  'days', (select json_object_agg(day::text, j) from per),
+  'totals', json_build_object(
+    'authUsers',   (select count(*) from auth.users where not coalesce(is_anonymous, false)),
+    'anonUsers',   (select count(*) from auth.users where coalesce(is_anonymous, false)),
+    'profiles',    (select count(*) from public.users where coalesce(account_type,'') <> 'agent'),
+    'agents',      (select count(*) from public.users where account_type = 'agent'),
+    'withKeys',    (select count(distinct user_id) from public.user_public_keys),
+    'keyBackups',  (select count(*) from public.key_backups),
+    'passkeys',    (select count(*) from public.webauthn_credentials),
+    'chats',       (select count(*) from public.conversations where type <> 'note_to_self'),
+    'messages',    (select count(*) from public.messages),
+    'active7',     (select count(distinct m.sender_id) from public.messages m join public.users u on u.id = m.sender_id where m.created_at::date between '${addDays(DAY, -6)}'::date and '${DAY}'::date and coalesce(u.account_type,'') <> 'agent'),
+    'active30',    (select count(distinct m.sender_id) from public.messages m join public.users u on u.id = m.sender_id where m.created_at::date between '${FROM30}'::date and '${DAY}'::date and coalesce(u.account_type,'') <> 'agent'),
+    'phoneBalanceUsd', (select coalesce(sum(balance_micros),0)/1e6 from public.phone_balances),
+    'topupsAllTimeUsd', (select coalesce(sum(amount_cents),0)/100.0 from public.phone_topups where status = 'paid'),
+    'topupsPending', (select count(*) from public.phone_topups where status = 'pending'),
+    'phoneLines',  (select count(*) from public.phone_lines)
+  )
+);
+commit;`;
+  const psql = ['exec', '-i', DB_CONTAINER, 'psql', '-U', 'postgres', '-d', 'postgres', '-At', '-q', '-v', 'ON_ERROR_STOP=1'];
+  const out = DB_SSH
+    ? await run('ssh', ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=30', DB_SSH, ['docker', ...psql].join(' ')], { input: sqlText, timeout: 90_000 })
+    : await run('docker', psql, { input: sqlText, timeout: 90_000 });
+  const line = out.split('\n').map((l) => l.trim()).find((l) => l.startsWith('{'));
+  if (!line) throw new Error(`no JSON from psql: ${out.slice(0, 200)}`);
+  return JSON.parse(line);
+}
+
+/** Daily npm downloads of the qc client over the strip (npm lags a day; missing days show as ·). */
+async function npm() {
+  const r = await fetch(`https://api.npmjs.org/downloads/range/${addDays(DAY, -STRIP_DAYS)}:${DAY}/${NPM_PKG}`, { signal: AbortSignal.timeout(20_000) });
+  if (!r.ok) throw new Error(`npm HTTP ${r.status}`);
+  const j = await r.json();
+  const days = Object.fromEntries((j.downloads || []).map((x) => [x.day, x.downloads]));
+  let version = null;
+  try { const v = await fetch(`https://registry.npmjs.org/${NPM_PKG}/latest`, { signal: AbortSignal.timeout(20_000) }); if (v.ok) version = (await v.json()).version; } catch {}
+  return { days, week: sum(DAYS, (d) => days[d] ?? 0), version };
+}
+
+async function traffic() {
+  const url = secret('CRAWLPROOF_DB_URL');
+  if (!url) throw new Error('no CRAWLPROOF_DB_URL');
+  const host = new URL(SITE).hostname.replace(/\./g, '\\.');
+  const proj = await pg(url, { p: { sql: `select id::text id from projects where url ~* $1 and archived_at is null order by tracker_enabled desc nulls last, created_at limit 1`, params: [`^https?://(www\\.)?${host}(/|$)`] } });
+  const id = proj.p[0]?.id;
+  if (!id) throw new Error(`no tracker project for ${host.replace(/\\/g, '')}`);
+  const q = await pg(url, {
+    ev: { sql: `select day::text d, page_path p, sum(count)::int n from tracker_event_daily_stats
+        where project_id = $1 and coalesce(kind, 'human') = 'human' and event = 'pageview' and day between $2 and $3 group by 1, 2`, params: [id, addDays(FROM30, -1), DAY] },
+    vis: { sql: `select day::text d, count(distinct visitor_id)::int v from tracker_visitor_daily_stats
+        where project_id = $1 and coalesce(kind, 'human') = 'human' and day between $2 and $3 group by 1`, params: [id, addDays(FROM30, -1), DAY] },
+  });
+  const per = (d) => {
+    const rows = q.ev.filter((r) => r.d === d);
+    return { visitors: q.vis.find((r) => r.d === d)?.v ?? 0, views: sum(rows, (r) => r.n) };
+  };
+  // Top pages, with per-chat and per-user paths folded so no ids or names reach the email.
+  const fold = (p) => p.replace(/^\/(chat|u|join|c)\/[^/?#]+.*/, '/$1/…');
+  const top = Object.entries(q.ev.filter((r) => r.d === DAY).reduce((a, r) => {
+    const p = fold(r.p);
+    a[p] = (a[p] || 0) + r.n;
+    return a;
+  }, {})).sort((a, b) => b[1] - a[1]).slice(0, 8);
+  return { days: Object.fromEntries([PREV, ...DAYS].map((d) => [d, per(d)])), v30: sum(q.vis.filter((r) => r.d >= FROM30), (r) => r.v), top };
+}
+
+// ---------------------------------------------------------------- render
+
+const INK = '#0b0b0b', MUTE = '#5c5b57', LINE = '#e6e5e1', UP = '#1a7f37', DOWN = '#b42318', ACCENT = '#0e7490', SOFT = '#ecfeff', AMBER = '#b54708';
+const n = (v) => (v === null || v === undefined ? '·' : Number(v).toLocaleString('en-US'));
+const usd = (v) => (v === null || v === undefined ? '·' : `$${Number(v).toFixed(2)}`);
+const mins = (s) => (s ? `${Math.round(Number(s) / 60).toLocaleString('en-US')} min` : '0 min');
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const signed = (d, f = n) => (d > 0 ? `+${f(d)}` : d < 0 ? `-${f(-d)}` : '±0');
+const plural = (k, word, many = `${word}s`) => `${n(k)} ${Number(k) === 1 ? word : many}`;
+const pick = (o, path) => path.split('.').reduce((a, k) => (a == null ? a : a[k]), o);
+
+function verdict(r) {
+  const s = r.db?.days?.[DAY];
+  if (!s) return 'The qrypt.chat database did not answer tonight, so there are no numbers.';
+  const t = r.traffic?.days[DAY];
+  const money = s.topupsUsd > 0 ? `${usd(s.topupsUsd)} in phone top-ups. ` : 'No money in. ';
+  return money +
+    `${plural(s.messages, 'message')} (${n(s.msgHuman)} from ${plural(s.senders, 'person', 'people')}, ${n(s.msgAgent)} from agents) in ${plural(s.activeChats, 'chat')}. ` +
+    `${plural(s.signups, 'signup')}, ${plural(s.logins, 'sign-in')}, ${plural(s.newChats, 'new chat')}` +
+    `${s.calls ? `, ${plural(s.calls, 'phone call')} (${mins(s.callSeconds)})` : ''}` +
+    `${t ? `, ${n(t.visitors)} visitors` : ''}.`;
+}
+
+function renderHtml(r, meta) {
+  const D = r.db?.days, X = r.db?.totals, T = r.traffic, N = r.npm;
+  const s = D?.[DAY], p = D?.[PREV];
+  const tile = (label, cur, prev, sub, fmt = n) => `<td style="width:25%;background:${SOFT};border-radius:10px;padding:12px 14px;vertical-align:top">
+<div style="font-size:12px;color:${MUTE};text-transform:uppercase;letter-spacing:.04em">${label}</div>
+<div style="font-size:26px;font-weight:700;margin-top:2px;color:${INK}">${fmt(cur)}</div>
+<div style="font-size:12px;color:${prev == null || cur == null ? MUTE : cur > prev ? UP : cur < prev ? DOWN : MUTE}">${prev == null || cur == null ? '&nbsp;' : `${signed(cur - prev, fmt === usd ? usd : n)} vs ${esc(dayLabel(PREV))}`}</div>
+<div style="font-size:11px;color:${MUTE};margin-top:4px">${sub}</div></td>`;
+  const h = (txt) => `<h2 style="font-size:14px;margin:24px 0 8px;border-bottom:2px solid ${LINE};padding-bottom:5px;color:${INK}">${txt}</h2>`;
+  const td = (x, right) => `<td style="padding:6px 8px;border-bottom:1px solid ${LINE};${right ? 'text-align:right;' : ''}font-size:13px">${x}</td>`;
+  const th = (x, right) => `<th style="padding:6px 8px;border-bottom:1px solid ${LINE};${right ? 'text-align:right;' : 'text-align:left;'}font-size:12px;color:${MUTE};font-weight:600">${x}</th>`;
+  const row = (label, value, note = '') => `<tr>${td(label)}${td(`<b>${value}</b>`, true)}${td(`<span style="color:${MUTE}">${note}</span>`)}</tr>`;
+  const bars = (key, fmt = n, color = ACCENT) => {
+    const vals = DAYS.map((d) => Number(pick(D?.[d], key) ?? 0));
+    const max = Math.max(1, ...vals);
+    return `<table style="border-collapse:collapse"><tr>${vals.map((v, i) => `<td style="vertical-align:bottom;padding:0 2px;text-align:center">
+<div style="font-size:10px;color:${MUTE}">${v ? fmt(v) : ''}</div>
+<div style="width:26px;height:${Math.max(2, Math.round((v / max) * 48))}px;background:${v ? color : LINE};border-radius:3px 3px 0 0"></div>
+<div style="font-size:10px;color:${MUTE};margin-top:2px">${esc(dayLabel(DAYS[i]).split(' ')[0])}</div></td>`).join('')}</tr></table>`;
+  };
+
+  const money = s ? `<table style="width:100%;border-collapse:collapse">
+${row('Phone top-ups paid', usd(s.topupsUsd), `${plural(s.topupsPaid, 'top-up')} · ${n(s.topupsOpened)} checkouts opened · all-time ${usd(X.topupsAllTimeUsd)}`)}
+${row('Phone calls charged', usd(s.callChargedUsd), `carrier cost ${usd(s.callCostUsd)}`)}
+${row('Phone credit held', usd(X.phoneBalanceUsd), `${plural(X.topupsPending, 'top-up')} pending · ${plural(X.phoneLines, 'phone line')}`)}
+</table>` : '';
+
+  const chat = s ? `<table style="width:100%;border-collapse:collapse">
+${row('Messages', n(s.messages), `${n(s.msgHuman)} from people · ${n(s.msgAgent)} from agents · ${n(X.messages)} all-time`)}
+${row('People who sent', n(s.senders), `${n(X.active7)} in 7 days · ${n(X.active30)} in 30 days`)}
+${row('Chats with activity', n(s.activeChats), `${n(X.chats)} chats in all (notes-to-self not counted)`)}
+${row('New chats', n(s.newChats), `${n(s.newDirect)} direct · ${n(s.newGroups)} group/room`)}
+${row('Phone calls', n(s.calls), `${mins(s.callSeconds)} billed · ${plural(s.agentCallEvents, 'agent phone session')}`)}
+</table>
+<div style="margin-top:10px">${bars('messages')}</div>` : '';
+
+  const people = s ? `<table style="width:100%;border-collapse:collapse">
+${row('Accounts', n(X.authUsers), `${n(s.signups)} signups · ${n(s.anonymous)} anonymous sessions · ${n(X.profiles)} profiles`)}
+${row('Sign-ins', n(s.logins), `${plural(s.signInUsers, 'account')} active (sign-in or session refresh)`)}
+${row('Agents', n(X.agents), `${n(s.newAgents)} new · ${plural(s.agentInvites, 'agent invite')}`)}
+${row('Encryption keys', n(X.withKeys), `accounts with a published key · ${n(X.keyBackups)} key backups · ${n(X.passkeys)} passkeys (+${n(s.passkeys)})`)}
+${row('qc CLI logins', n(s.cliLogins), N?.version ? `qc ${esc(N.version)} on npm` : '')}
+</table>` : '';
+
+  const surfaces = (N || T) ? `<table style="width:100%;border-collapse:collapse">
+${N ? row('npm downloads (qc)', n(N.days[DAY]), `${n(N.week)} in 7 days · npm counts lag a day`) : ''}
+${T ? row('Visitors', n(T.days[DAY].visitors), `${n(T.days[DAY].views)} page views · ${n(T.v30)} visitors in 30 days`) : ''}
+${s ? row('Blog posts published', n(s.blogPosts), '') : ''}
+</table>
+${T?.top.length ? `<p style="font-size:12px;color:${MUTE};margin:8px 0 0">Top pages: ${T.top.map(([pth, v]) => `${esc(pth)} ${n(v)}`).join(' · ')}</p>` : ''}` : '';
+
+  const strip = D ? `<table style="width:100%;border-collapse:collapse;margin-top:6px"><tr>${th('Day')}${th('Messages', true)}${th('Senders', true)}${th('Signups', true)}${th('Sign-ins', true)}${th('New chats', true)}${th('Calls', true)}${th('Top-ups', true)}${N ? th('npm', true) : ''}${T ? th('Visitors', true) : ''}</tr>
+${DAYS.slice().reverse().map((d) => { const v = D[d] || {}; return `<tr>${td(esc(dayLabel(d)))}${td(n(v.messages ?? 0), true)}${td(n(v.senders ?? 0), true)}${td(n(v.signups ?? 0), true)}${td(n(v.logins ?? 0), true)}${td(n(v.newChats ?? 0), true)}${td(n(v.calls ?? 0), true)}${td(usd(v.topupsUsd ?? 0), true)}${N ? td(n(N.days[d]), true) : ''}${T ? td(n(T.days[d]?.visitors ?? 0), true) : ''}</tr>`; }).join('\n')}</table>` : '';
+
+  return `<!doctype html><html><body style="margin:0;padding:0;background:#faf9f7;color:${INK};font:14px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif">
+<div style="max-width:760px;margin:0 auto;padding:22px 16px">
+<div style="background:linear-gradient(135deg,#083344,${ACCENT});color:#fff;border-radius:14px;padding:18px 20px">
+<div style="font-size:12px;opacity:.8;letter-spacing:.05em;text-transform:uppercase">QryptChat nightly · ${esc(dayLabel(DAY, true))}</div>
+<div style="font-size:22px;font-weight:700;margin:4px 0 6px">${esc(s ? `${plural(s.messages, 'message')} · ${plural(s.senders, 'sender')} · ${plural(s.signups, 'signup')}` : 'No numbers tonight')}</div>
+<div style="font-size:14px;opacity:.92">${esc(verdict(r))}</div>
+</div>
+<div style="background:#fff;border-radius:14px;padding:6px 14px 16px;margin-top:12px;border:1px solid ${LINE}">
+${s ? `<table style="width:100%;border-collapse:separate;border-spacing:6px 10px"><tr>
+${tile('Messages', s.messages, p?.messages ?? null, `${n(s.msgAgent)} from agents`)}
+${tile('Senders', s.senders, p?.senders ?? null, `${n(X.active7)} in 7 days`)}
+${tile('Signups', s.signups, p?.signups ?? null, `${n(X.authUsers)} accounts in all`)}
+${tile(T ? 'Visitors' : 'Sign-ins', T ? T.days[DAY].visitors : s.logins, T ? T.days[PREV].visitors : p?.logins ?? null, T ? `${n(T.days[DAY].views)} page views` : `${n(s.signInUsers)} active accounts`)}
+</tr></table>` : ''}
+${X?.topupsPending ? `<div style="font-size:13px;margin:4px 6px 0;padding:9px 12px;border-left:3px solid ${AMBER};background:#fef0c7;color:${AMBER}">${plural(X.topupsPending, 'phone top-up checkout')} opened and not paid.</div>` : ''}
+${s ? h('Chat') + chat : ''}
+${s ? h('Money') + money : ''}
+${s ? h('People') + people : ''}
+${surfaces ? h('Downloads + traffic') + surfaces : ''}
+${D ? h('Last 7 days') + strip : ''}
+</div>
+<p style="font-size:11px;color:${MUTE};margin:14px 4px 0">Counts only: messages are end-to-end encrypted and no content, name or number is in this report. Generated ${esc(meta.generatedAt)} on ${esc(hostname())}.${meta.problems.length ? ` Sources skipped: ${esc(meta.problems.join('; '))}.` : ''}</p>
+</div></body></html>`;
+}
+
+function renderText(r, meta) {
+  const s = r.db?.days?.[DAY], X = r.db?.totals, t = r.traffic?.days[DAY], N = r.npm;
+  return [
+    `QryptChat nightly · ${dayLabel(DAY, true)}`,
+    '',
+    verdict(r),
+    '',
+    s ? `Chat: ${n(s.messages)} messages (${n(s.msgHuman)} people, ${n(s.msgAgent)} agents) · ${plural(s.senders, "sender")} (${n(X.active7)} in 7d, ${n(X.active30)} in 30d) · ${n(s.activeChats)} active chats · ${n(s.newChats)} new chats · ${n(s.calls)} calls (${mins(s.callSeconds)})` : '',
+    s ? `Money: top-ups ${usd(s.topupsUsd)} (${n(s.topupsPaid)} paid, ${n(s.topupsOpened)} opened, all-time ${usd(X.topupsAllTimeUsd)}) · calls charged ${usd(s.callChargedUsd)} vs carrier ${usd(s.callCostUsd)} · credit held ${usd(X.phoneBalanceUsd)}` : '',
+    s ? `People: ${n(X.authUsers)} accounts (+${n(s.signups)}, ${n(s.anonymous)} anon) · ${n(s.logins)} sign-ins · ${n(X.agents)} agents (+${n(s.newAgents)}) · ${n(X.withKeys)} with keys · ${n(s.cliLogins)} qc logins · ${n(s.passkeys)} new passkeys` : '',
+    N ? `npm: ${n(N.days[DAY])} qc downloads (${n(N.week)} in 7 days)${N.version ? `, latest ${N.version}` : ''}` : '',
+    t ? `Traffic: ${n(t.visitors)} visitors, ${n(t.views)} views` : '',
+    meta.problems.length ? `\nSources skipped: ${meta.problems.join('; ')}` : '',
+  ].filter((l) => l !== '').join('\n');
+}
+
+function subjectLine(r) {
+  const s = r.db?.days?.[DAY], t = r.traffic?.days[DAY];
+  const parts = [
+    s ? plural(s.messages, 'message') : 'stats unavailable',
+    s ? plural(s.senders, 'sender') : null,
+    s ? plural(s.signups, 'signup') : null,
+    s?.topupsUsd ? `${usd(s.topupsUsd)} in` : null,
+    t ? `${n(t.visitors)} visitors` : null,
+  ].filter(Boolean);
+  return `QryptChat ${dayLabel(DAY)}: ${parts.join(', ')}`;
+}
+
+// ---------------------------------------------------------------- main
+
+async function resend(key, body) {
+  const r = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || !j.id) throw new Error(`Resend ${r.status}: ${JSON.stringify(j).slice(0, 300)}`);
+  return j.id;
+}
+
+async function main() {
+  const t0 = Date.now();
+  const problems = [];
+  const settle = async (name, fn) => { try { return await fn(); } catch (e) { problems.push(`${name} (${e.message.slice(0, 160)})`); return null; } };
+  const [d, np, tr] = await Promise.all([settle('qrypt.chat db', db), settle('npm', npm), settle('tracker', traffic)]);
+  if (!d) throw new Error(`the qrypt.chat database did not answer:\n  ${problems.join('\n  ')}`);
+
+  const r = { db: d, npm: np, traffic: tr };
+  const meta = { generatedAt: new Date().toISOString().replace('T', ' ').slice(0, 16) + ' UTC', problems };
+  const html = renderHtml(r, meta), text = renderText(r, meta), subject = subjectLine(r);
+
+  mkdirSync(join(DATA_DIR, 'days'), { recursive: true });
+  mkdirSync(join(DATA_DIR, 'out'), { recursive: true });
+  writeFileSync(join(DATA_DIR, 'out', 'latest.html'), html);
+  writeFileSync(join(DATA_DIR, 'out', 'latest.txt'), text);
+  writeFileSync(join(DATA_DIR, 'days', `${DAY}.json`), JSON.stringify({ ...d.days[DAY], totals: d.totals, npm: np?.days[DAY] ?? null, traffic: tr?.days[DAY] ?? null }));
+
+  if (DRY) {
+    console.log(text);
+    console.log(`\ndry run · subject: ${subject} · wrote ${join(DATA_DIR, 'out', 'latest.html')} · ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+    return;
+  }
+  const key = resendKey();
+  if (!key) throw new Error('no RESEND_API_KEY to send with');
+  const id = await resend(key, { from: FROM, to: TO, subject, html, text });
+  console.log(`sent ${id} to ${TO.join(', ')}: ${subject} (${((Date.now() - t0) / 1000).toFixed(1)}s)`);
+}
+
+main().catch(async (e) => {
+  const msg = String(e && e.stack || e);
+  console.error(`qryptchat-nightly: ${msg}`);
+  if (!DRY) {
+    try {
+      const key = resendKey();
+      if (key) await resend(key, { from: FROM, to: TO, subject: 'QryptChat nightly FAILED', text: `The QryptChat report for ${DAY} could not be produced.\n\n${msg}\n\nHost: ${hostname()}` });
+    } catch (e2) { console.error(`qryptchat-nightly: could not mail the failure either: ${e2.message}`); }
+    try { execFileSync('alert', ['--key', 'qryptchat-nightly', '--every', '12h', `QryptChat nightly failed for ${DAY}: ${String(e?.message || e).slice(0, 120)}`], { stdio: 'ignore', timeout: 60_000 }); } catch {}
+  }
+  process.exit(1);
+});
