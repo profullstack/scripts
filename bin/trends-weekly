@@ -136,7 +136,11 @@ async function houseTrending(base, name) {
     note: `${num(j.documents)} ${name === 'rssamp' ? 'feeds' : 'sources'} counted, ${j.window_days}d vs the ${j.window_days}d before`,
     generatedAt: j.generated_at,
     topics: j.topics.map((t) => ({ term: t.topic, score: t.score, detail: `${num(t.count)} now, ${num(t.prior_count)} before` })),
-    collections: Array.isArray(j.collections) ? j.collections : [],
+    // NicheDB counts collections exactly, so a new source's bulk import tops the list (places
+    // +1.7M from 0, housing 1,728 -> 109,120, trains 1 -> 3,315 on 2026-12-14). Keep collections
+    // with a real prior week (1,000+ items) that grew at most 5x: steady growth, not a backfill.
+    collections: (Array.isArray(j.collections) ? j.collections : [])
+      .filter((c) => Number(c.prior_items) >= 1000 && Number(c.items) <= 5 * Number(c.prior_items)),
   };
 }
 
