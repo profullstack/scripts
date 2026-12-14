@@ -479,6 +479,38 @@ threatcrush-nightly --to a@b.com,c@d    someone else (default anthony@ + preshy@
 Runs from cron at 06:00 UTC. A failure is mailed as "ThreatCrush nightly FAILED"
 and raised with `alert --key threatcrush-nightly`.
 
+## trends-weekly
+
+One email a week: what the web is writing and searching about more than last
+week, read against what we sell. Three sources, each of which may fail on its own
+and is then named in the email: RSSAmp (`rssamp.com/api/trending`, independent
+blogs and news, last 7 days vs the 7 before), NicheDB (`nichedb.dev/api/trending`,
+same method over NicheDB items, plus the collections that grew most), and vidIQ's
+public YouTube pages (rising search topics this week, trending keywords, US
+trending videos), read from their server-rendered `__NEXT_DATA__` with no login
+and no credits. Terms are collated across sources; a subject two independent
+crawls agree on ranks first, and terms absent from last week's run are marked new.
+A short memo (headline, trends to use with the product and angle, watch, skip) is
+written by `@profullstack/ai-providers`: c0mpute first (free tier, 4B models),
+then OpenAI/Anthropic; if every model fails the email still goes without it. The
+week is also written as a page with an archive at
+https://dev.profullstack.com/~anthony/trends/ and linked from the email.
+
+```
+trends-weekly --to a@b.com      build, publish the page, email it
+trends-weekly --dry-run         build under ~/.local/share/trends-weekly, publish and send nothing
+trends-weekly --no-ai           skip the memo
+trends-weekly --no-mail         publish the page only
+trends-weekly --no-page         email only
+```
+
+Two things that bit while building it: rssamp sits behind CrawlProof, which
+answers a server sending a browser user agent with HTTP 402, so the script sends
+an honest one; and claude-haiku-5-5 thinks before it writes, so at 2500 max tokens
+it spent 2371 on thinking and returned no text (the call uses 8000). Mail goes
+over SMTP from the riotcoder mailbox, not Resend. Runs from cron Mondays 14:00
+UTC; a failure is raised with `alert --key trends-weekly`.
+
 ### CoinPay signing monitor
 
 `coinpay-vault-watch` runs on dev2 every 15 minutes. `coinpay-vault-watch --check`
