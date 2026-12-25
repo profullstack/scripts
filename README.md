@@ -400,6 +400,25 @@ nichedb-nightly --from-json FILE   render saved numbers instead of reading
 
 Runs from cron at 05:05 UTC. A failure is mailed as "NicheDB nightly FAILED".
 
+## coinpay-nightly
+
+The nightly coinpayportal.com report: visitors, signups, logins, payments on
+every rail, checkouts, invoices, wallets, escrows and anything stuck, with the
+last 7 days beside them. Volume from our own sites and from outside merchants is
+shown apart, and accounts a partner platform created over the API are never
+counted as signups. It replaces CoinPay's in-app `/api/cron/daily-stats` email.
+
+```sh
+coinpay-nightly                    # mail yesterday's (UTC) report
+coinpay-nightly --dry-run          # build it under ~/.local/share/coinpay-nightly, send nothing
+coinpay-nightly --day 2026-12-24   # a specific UTC day
+coinpay-nightly --to a@b.com,c@d   # someone else (default anthony@ + preshy@profullstack.com)
+```
+
+Logins come from `auth.login` rows in CoinPay's `audit_log`, recorded from
+2026-12-25; earlier days show as `·`. Runs from cron at 06:35 UTC. A failure is
+mailed as "CoinPay nightly FAILED".
+
 ## pairux-nightly
 
 The nightly PairUX report: installs, downloads and real users, in the same

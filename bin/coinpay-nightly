@@ -1,0 +1,463 @@
+#!/usr/bin/env node
+// coinpay-nightly — one email a night: coinpayportal.com stats for yesterday (UTC). Visitors, signups,
+// logins, payments on every rail (our own sites and outside merchants apart), checkouts, invoices and
+// anything stuck, with the last 7 days beside them. Replaces the in-app /api/cron/daily-stats email.
+//
+//   coinpay-nightly                    send the report for yesterday (UTC)
+//   coinpay-nightly --dry-run          build it, write it under the data dir, send nothing
+//   coinpay-nightly --day 2026-12-01   report a specific UTC day
+//   coinpay-nightly --to a@b.com,c@d   someone else (default anthony@ + preshy@profullstack.com)
+//
+// Sources, each of which may fail on its own and is then named in the email:
+//   db       the coinpayportal-com-supabase-db container on dev2 (apps.buffalo), read-only, through
+//            `docker exec ... psql`. Run it on dev2 (or set CP_DB_SSH=user@host).
+//   traffic  the CrawlProof tracker rollups of coinpayportal.com (CRAWLPROOF_DB_URL).
+// Secrets: RESEND_API_KEY and CRAWLPROOF_DB_URL from the team vault fleet-nightly--prod.
+//
+// How things are counted:
+//   signups     merchants who registered themselves. Accounts a partner platform created over the API
+//               (auth_provider = platform) and test/probe addresses are counted apart.
+//   logins      auth.login rows in audit_log (password, passphrase, passkey, CLI). Recorded from
+//               2026-12-25 on; earlier days show as ·. "Sign in with CoinPay" on other sites is the
+//               used OAuth codes.
+//   our sites   businesses owned by a Profullstack account. Their volume is our own products selling
+//               through CoinPay, so it is never shown as outside merchants' volume.
+
+import { execFile, execFileSync } from 'node:child_process';
+import { mkdirSync, readFileSync, writeFileSync, existsSync, rmSync, mkdtempSync } from 'node:fs';
+import { homedir, hostname, tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+process.env.PATH = [
+  join(homedir(), '.local/bin'),
+  join(homedir(), '.local/share/mise/shims'),
+  join(homedir(), '.bun/bin'),
+  '/usr/local/bin', '/usr/bin', '/bin',
+  process.env.PATH || '',
+].join(':');
+
+const DATA_DIR = process.env.CP_NIGHTLY_DATA || join(homedir(), '.local/share/coinpay-nightly');
+const SITE = process.env.CP_SITE || 'https://coinpayportal.com';
+const DB_CONTAINER = process.env.CP_DB_CONTAINER || 'coinpayportal-com-supabase-db';
+const DB_SSH = process.env.CP_DB_SSH || '';
+const DEFAULT_FROM = 'CoinPay nightly <pulse@profullstack.com>';
+const DEFAULT_TO = 'anthony@profullstack.com,preshy@profullstack.com';
+const STRIP_DAYS = 7;
+
+const args = process.argv.slice(2);
+const flag = (name) => args.includes(name);
+const opt = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined; };
+const DRY = flag('--dry-run');
+const TO = (opt('--to') || process.env.CP_REPORT_TO || DEFAULT_TO).split(',').map((s) => s.trim()).filter(Boolean);
+const FROM = process.env.CP_REPORT_FROM || DEFAULT_FROM;
+
+const isoDay = (d) => d.toISOString().slice(0, 10);
+const addDays = (iso, k) => isoDay(new Date(Date.parse(`${iso}T00:00:00Z`) + k * 86_400_000));
+const dayLabel = (iso, withYear = false) => {
+  const d = new Date(`${iso}T00:00:00Z`);
+  const part = (o) => d.toLocaleDateString('en-US', { timeZone: 'UTC', ...o });
+  return `${part({ weekday: 'short' })} ${part({ month: 'short' })} ${part({ day: 'numeric' })}${withYear ? `, ${part({ year: 'numeric' })}` : ''}`;
+};
+const DAY = opt('--day') || addDays(isoDay(new Date()), -1);
+if (!/^\d{4}-\d{2}-\d{2}$/.test(DAY)) throw new Error(`--day wants YYYY-MM-DD, got ${DAY}`);
+const PREV = addDays(DAY, -1);
+const DAYS = Array.from({ length: STRIP_DAYS }, (_, i) => addDays(DAY, i - STRIP_DAYS + 1));
+const FROM30 = addDays(DAY, -29);
+
+const run = (cmd, argv, opts = {}) => new Promise((resolve, reject) => {
+  const child = execFile(cmd, argv, { maxBuffer: 64 << 20, timeout: opts.timeout || 120_000, env: { ...process.env, ...opts.env } }, (err, out, errOut) =>
+    err ? reject(new Error(`${cmd}: ${(errOut || err.message).trim().split('\n').slice(-3).join(' ')}`)) : resolve(out));
+  if (opts.input !== undefined) { child.stdin.end(opts.input); }
+});
+
+function parseEnv(text) {
+  const out = {};
+  for (const line of text.split('\n')) {
+    const m = /^\s*(?:export\s+)?([A-Z0-9_]+)\s*=\s*(.*)\s*$/.exec(line);
+    if (!m) continue;
+    let v = m[2];
+    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+    out[m[1]] = v;
+  }
+  return out;
+}
+
+const vaults = {};
+function vault(name) {
+  if (vaults[name]) return vaults[name];
+  vaults[name] = {};
+  const dir = mkdtempSync(join(tmpdir(), 'coinpay-nightly-'));
+  try {
+    execFileSync('logicsrc', ['teams', 'pull', 'profullstack', name, 'prod', '--env', join(dir, 'env')], { stdio: 'ignore', timeout: 60_000 });
+    vaults[name] = parseEnv(readFileSync(join(dir, 'env'), 'utf8'));
+  } catch {} finally { rmSync(dir, { recursive: true, force: true }); }
+  return vaults[name];
+}
+const secret = (k, from = 'fleet-nightly') => process.env[k] || vault(from)[k];
+
+function resendKey() {
+  const k = secret('RESEND_API_KEY');
+  if (k) return k;
+  const f = join(homedir(), '.config/logicsrc/shell.env');
+  return existsSync(f) ? parseEnv(readFileSync(f, 'utf8')).RESEND_API_KEY : undefined;
+}
+
+/** Named read-only queries against one Postgres, through Bun's client. */
+async function pg(url, queries) {
+  const script = `
+    import { SQL } from "bun";
+    const sql = new SQL(process.env.DBURL);
+    await sql.unsafe("set session characteristics as transaction read only");
+    const [ro] = await sql.unsafe("show transaction_read_only");
+    if (ro.transaction_read_only !== "on") throw new Error("not read-only");
+    const qs = JSON.parse(process.env.QUERIES), out = {};
+    for (const [k, q] of Object.entries(qs)) out[k] = await sql.unsafe(q.sql, q.params || []);
+    console.log(JSON.stringify(out));
+    await sql.close();`;
+  const out = await run('bun', ['-e', script], { env: { DBURL: url, QUERIES: JSON.stringify(queries) }, timeout: 90_000 });
+  return JSON.parse(out.trim().split('\n').pop());
+}
+
+const sum = (xs, f = (x) => x) => xs.reduce((a, x) => a + (Number(f(x)) || 0), 0);
+
+// ---------------------------------------------------------------- sources
+
+const OURS = `(m.email ~* '@([a-z0-9-]+\\.)*profullstack\\.com$' or m.email ~* '^(ettinger@gmail\\.com|riotcoder|chovy@)')`;
+const PROBE = `(m.email ~* '(@example\\.|@mailto\\.plus$|@gmeenramy\\.com$|@maxxspace\\.com$|probe|recon|^tst[0-9a-f])' or coalesce(m.name,'') ~* '\\m(probe|recon|escrowprobe|test)\\M')`;
+const SETTLED = `p.status in ('confirmed','forwarding','forwarded','forwarding_failed','completed')`;
+// USDC is the only x402 asset with a USD amount we can read off the row (6 decimals).
+const X402_USD = `x.network like 'eip155:%' and x.amount ~ '^[0-9]+$' and lower(x.asset) in ('0x833589fcd6edb6e08f4c7c32d4f71b54bda02913','0x3c499c542cef5e3811e1192ce70d8cc03d5c3359')`;
+
+/** One JSON object per day (30 days plus the one before) and totals, from one read-only session. */
+async function db() {
+  const from = addDays(FROM30, -1), to = DAY;
+  const end = `('${DAY}'::date + 1)`;
+  const sqlText = `
+begin transaction read only;
+set local time zone 'UTC';
+with d as (select g::date as day from generate_series('${from}'::date, '${to}'::date, '1 day') g),
+mer as (select m.created_at::date as day, m.auth_provider = 'platform' as plat, ${OURS} as ours, ${PROBE} as probe from merchants m where m.created_at >= '${from}'::date),
+pay as (
+  select p.confirmed_at::date as day, p.amount, ${OURS} as ours,
+         case when p.crypto_amount > 0 then p.amount * p.fee_amount / p.crypto_amount else 0 end as fee
+  from payments p join businesses b on b.id = p.business_id join merchants m on m.id = b.merchant_id
+  where ${SETTLED} and p.currency = 'USD' and p.confirmed_at >= '${from}'::date and p.confirmed_at < ${end}
+),
+card as (
+  select s.created_at::date as day, s.amount / 100.0 as amount, coalesce(s.platform_fee_amount, 0) / 100.0 as fee, coalesce(${OURS}, false) as ours
+  from stripe_transactions s left join merchants m on m.id = s.merchant_id where s.status = 'completed' and s.currency ilike 'usd' and s.created_at >= '${from}'::date
+),
+pp as (
+  select coalesce(t.captured_at, t.created_at)::date as day, t.amount - coalesce(t.refunded_amount, 0) as amount, coalesce(t.platform_fee_amount, 0) as fee, coalesce(${OURS}, false) as ours
+  from paypal_transactions t left join merchants m on m.id = t.merchant_id where t.status = 'completed' and t.currency = 'USD' and coalesce(t.captured_at, t.created_at) >= '${from}'::date
+),
+x4 as (
+  select x.settled_at::date as day, case when ${X402_USD} then x.amount::numeric / 1e6 else 0 end as amount, 0::numeric as fee, coalesce(${OURS}, false) as ours
+  from x402_payments x left join businesses b on b.id = x.business_id left join merchants m on m.id = b.merchant_id where x.status = 'settled' and x.settled_at >= '${from}'::date
+),
+bank as (
+  select t.completed_at::date as day, t.amount_minor / 100.0 as amount, coalesce(t.fee_minor, 0) / 100.0 as fee, coalesce(${OURS}, false) as ours
+  from bank_transfers t left join merchants m on m.id = t.merchant_id where t.completed_at >= '${from}'::date and t.returned_at is null and t.payment_id is null and t.currency ilike 'usd'
+),
+money as (
+  select 'crypto' as rail, day, amount, fee, ours from pay union all select 'card', day, amount, fee, ours from card
+  union all select 'paypal', day, amount, fee, ours from pp union all select 'x402', day, amount, fee, ours from x4 union all select 'bank', day, amount, fee, ours from bank
+),
+opened as (
+  select p.created_at::date as day, p.business_id, p.status, ${OURS} as ours from payments p join businesses b on b.id = p.business_id join merchants m on m.id = b.merchant_id
+  where p.created_at >= '${from}'::date
+),
+per as (
+  select d.day, json_build_object(
+    'signups',      (select count(*) from mer where mer.day = d.day and not coalesce(plat, false) and not probe and not ours),
+    'probes',       (select count(*) from mer where mer.day = d.day and not coalesce(plat, false) and (probe or ours)),
+    'platform',     (select count(*) from mer where mer.day = d.day and plat),
+    'logins',       (select count(*) from audit_log where action = 'auth.login' and created_at::date = d.day),
+    'loginUsers',   (select count(distinct merchant_id) from audit_log where action = 'auth.login' and created_at::date = d.day),
+    'loginMethods', (select json_object_agg(k, c) from (select coalesce(detail->>'method', 'other') k, count(*) c from audit_log where action = 'auth.login' and created_at::date = d.day group by 1) z),
+    'sso',          (select count(*) from oauth_authorization_codes where used and created_at::date = d.day),
+    'ssoUsers',     (select count(distinct user_id) from oauth_authorization_codes where used and created_at::date = d.day),
+    'paid',         (select count(*) from money where money.day = d.day),
+    'usd',          (select coalesce(sum(amount), 0) from money where money.day = d.day),
+    'paidOut',      (select count(*) from money where money.day = d.day and not ours),
+    'usdOut',       (select coalesce(sum(amount), 0) from money where money.day = d.day and not ours),
+    'fees',         (select coalesce(sum(fee), 0) from money where money.day = d.day),
+    'feesOut',      (select coalesce(sum(fee), 0) from money where money.day = d.day and not ours),
+    'rails',        (select json_object_agg(rail, json_build_object('n', c, 'usd', a)) from (select rail, count(*) c, sum(amount) a from money where money.day = d.day group by 1) z),
+    'lnPaid',       (select count(*) from ln_payments where status = 'settled' and settled_at::date = d.day),
+    'lnSats',       (select coalesce(sum(amount_msat), 0) / 1000 from ln_payments where status = 'settled' and settled_at::date = d.day),
+    'opened',       (select count(*) from opened where opened.day = d.day),
+    'openedBiz',    (select count(distinct business_id) from opened where opened.day = d.day),
+    'expired',      (select count(*) from opened where opened.day = d.day and status = 'expired'),
+    'sessions',     (select count(*) from checkout_sessions where created_at::date = d.day),
+    'sessionsPaid', (select count(*) from checkout_sessions where paid_at::date = d.day),
+    'invoices',     (select count(*) from invoices where created_at::date = d.day),
+    'invoicesPaid', (select count(*) from invoices where paid_at::date = d.day and status = 'paid'),
+    'invoicesUsd',  (select coalesce(sum(amount), 0) from invoices where paid_at::date = d.day and status = 'paid' and currency = 'USD'),
+    'businesses',   (select count(*) from businesses where created_at::date = d.day and not coalesce(auto_provisioned, false)),
+    'wallets',      (select count(*) from wallets where created_at::date = d.day),
+    'walletTxs',    (select count(*) from wallet_transactions where created_at::date = d.day),
+    'escrows',      (select count(*) from escrows where created_at::date = d.day),
+    'escrowsFunded',(select count(*) from escrows where funded_at::date = d.day),
+    'swaps',        (select count(*) from exchange_orders where created_at::date = d.day),
+    'oauthApps',    (select count(*) from oauth_clients where created_at::date = d.day),
+    'fraud',        (select count(*) from fraud_events where created_at::date = d.day),
+    'hooksFailed',  (select count(*) from hub_webhook_deliveries where status = 'failed' and to_timestamp(updated_at / 1000.0)::date = d.day),
+    'hooks',        (select count(*) from hub_webhook_deliveries where to_timestamp(created_at / 1000.0)::date = d.day),
+    'payoutChanges',(select count(*) from audit_log where action = 'wallet.payout_changed' and created_at::date = d.day)
+  ) j from d
+)
+select json_build_object(
+  'days', (select json_object_agg(day::text, j) from per),
+  'loginsSince', (select min(created_at)::date::text from audit_log where action = 'auth.login'),
+  'newMerchants', (select coalesce(json_agg(z), '[]') from (select m.name, m.email, (select count(*) from businesses b where b.merchant_id = m.id) biz from merchants m
+      where m.created_at::date = '${DAY}'::date and m.auth_provider is distinct from 'platform' and not ${PROBE} and not ${OURS} order by m.created_at desc limit 10) z),
+  'paidList', (select coalesce(json_agg(z), '[]') from (select b.name, p.amount, p.blockchain as via, ${OURS} as ours, p.status from payments p join businesses b on b.id = p.business_id join merchants m on m.id = b.merchant_id
+      where ${SETTLED} and p.currency = 'USD' and p.confirmed_at::date = '${DAY}'::date order by p.amount desc limit 10) z),
+  'ssoApps', (select coalesce(json_agg(z), '[]') from (select c.name, count(*) n from oauth_authorization_codes a join oauth_clients c using (client_id) where a.used and a.created_at::date = '${DAY}'::date group by 1 order by 2 desc limit 8) z),
+  'totals', json_build_object(
+    'merchants',   (select count(*) from merchants where auth_provider is distinct from 'platform'),
+    'platform',    (select count(*) from merchants where auth_provider = 'platform'),
+    'businesses',  (select count(*) from businesses where not coalesce(auto_provisioned, false)),
+    'wallets',     (select count(*) from wallets),
+    'oauthApps',   (select count(*) from oauth_clients),
+    'settledUsd',  (select coalesce(sum(p.amount), 0) from payments p where ${SETTLED} and p.currency = 'USD') +
+                   (select coalesce(sum(amount), 0) / 100.0 from stripe_transactions where status = 'completed' and currency ilike 'usd') +
+                   (select coalesce(sum(amount - coalesce(refunded_amount, 0)), 0) from paypal_transactions where status = 'completed' and currency = 'USD'),
+    'openInvoices',(select count(*) from invoices where status in ('sent', 'overdue')),
+    'overdue',     (select count(*) from invoices where status = 'overdue'),
+    'stuck',       (select count(*) from payments where status in ('confirmed', 'forwarding') and confirmed_at < now() - interval '1 hour'),
+    'stuckNew',    (select count(*) from payments where status in ('confirmed', 'forwarding', 'forwarding_failed') and confirmed_at < now() - interval '1 hour' and confirmed_at > now() - interval '7 days'),
+    'forwardFailed', (select count(*) from payments where status = 'forwarding_failed'),
+    'hooksPending',(select count(*) from hub_webhook_deliveries where status = 'pending')
+  )
+);
+commit;`;
+  const psql = ['exec', '-i', DB_CONTAINER, 'psql', '-U', 'postgres', '-d', 'postgres', '-At', '-q', '-v', 'ON_ERROR_STOP=1'];
+  const out = DB_SSH
+    ? await run('ssh', ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=30', DB_SSH, ['docker', ...psql].join(' ')], { input: sqlText, timeout: 90_000 })
+    : await run('docker', psql, { input: sqlText, timeout: 90_000 });
+  // json_agg puts line breaks between rows, so take the whole object, not one line.
+  if (!out.includes('{')) throw new Error(`no JSON from psql: ${out.slice(0, 200)}`);
+  const r = JSON.parse(out.slice(out.indexOf('{'), out.lastIndexOf('}') + 1));
+  // CoinPay has had merchants and settled payments since launch: a zero is the wrong database.
+  if (!r.totals.merchants || !Number(r.totals.settledUsd)) throw new Error('merchants or settled volume is 0; this is not the production database');
+  // Before sign-ins were recorded a 0 would be a lie: show those days as unknown.
+  for (const [d, v] of Object.entries(r.days)) if (!r.loginsSince || d < r.loginsSince) v.logins = v.loginUsers = null;
+  return r;
+}
+
+async function traffic() {
+  const url = secret('CRAWLPROOF_DB_URL');
+  if (!url) throw new Error('no CRAWLPROOF_DB_URL');
+  const host = new URL(SITE).hostname.replace(/\./g, '\\.');
+  const re = `^https?://(www\\.)?${host}(/|$)`;
+  // The site is registered twice in CrawlProof and only one row collects, so read every match.
+  const mine = `project_id in (select id from projects where url ~* $1 and archived_at is null)`;
+  const q = await pg(url, {
+    p: { sql: `select count(*)::int n from projects where url ~* $1 and archived_at is null`, params: [re] },
+    ev: { sql: `select day::text d, page_path p, sum(count)::int n from tracker_event_daily_stats
+        where ${mine} and coalesce(kind, 'human') = 'human' and event = 'pageview' and day between $2 and $3 group by 1, 2`, params: [re, addDays(FROM30, -1), DAY] },
+    vis: { sql: `select day::text d, coalesce(kind, 'human') k, count(distinct visitor_id)::int v from tracker_visitor_daily_stats
+        where ${mine} and day between $2 and $3 group by 1, 2`, params: [re, addDays(FROM30, -1), DAY] },
+    ref: { sql: `select referrer_host h, sum(count)::int n from tracker_event_daily_stats
+        where ${mine} and coalesce(kind, 'human') = 'human' and event = 'pageview' and day = $2 and coalesce(referrer_host, '') <> '' and referrer_host !~* $3 group by 1 order by 2 desc limit 6`, params: [re, DAY, `(^|\\.)${host}$`] },
+  });
+  if (!q.p[0].n) throw new Error('no tracker project for the site');
+  const vis = (d, k) => q.vis.find((r) => r.d === d && r.k === k)?.v ?? 0;
+  const per = (d) => {
+    const rows = q.ev.filter((r) => r.d === d);
+    return { visitors: vis(d, 'human'), bots: vis(d, 'bot'), views: sum(rows, (r) => r.n), signupViews: sum(rows.filter((r) => /^\/(signup|register)\/?$/.test(r.p || '')), (r) => r.n) };
+  };
+  // Fold per-payment, per-invoice and per-person paths so no id or address reaches the email.
+  const fold = (p) => String(p || '/').replace(/[?#].*/, '').replace(/^\/(pay|invoices?|checkout|escrow|u|i|explorer|payments|businesses|documents|sign)\/[^/]+.*/, '/$1/…');
+  const top = Object.entries(q.ev.filter((r) => r.d === DAY).reduce((a, r) => { const p = fold(r.p); a[p] = (a[p] || 0) + r.n; return a; }, {})).sort((a, b) => b[1] - a[1]).slice(0, 8);
+  return { days: Object.fromEntries([PREV, ...DAYS].map((d) => [d, per(d)])), v30: sum(q.vis.filter((r) => r.k === 'human' && r.d >= FROM30), (r) => r.v), top, refs: q.ref };
+}
+
+// ---------------------------------------------------------------- render
+
+const INK = '#0b0b0b', MUTE = '#5c5b57', LINE = '#e6e5e1', UP = '#1a7f37', DOWN = '#b42318', ACCENT = '#6d28d9', SOFT = '#f5f3ff', AMBER = '#b54708';
+const n = (v) => (v === null || v === undefined ? '·' : Number(v).toLocaleString('en-US'));
+const usd = (v) => (v === null || v === undefined ? '·' : `$${Number(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const signed = (d, f = n) => (d > 0 ? `+${f(d)}` : d < 0 ? `-${f(-d)}` : '±0');
+const plural = (k, word, many = `${word}s`) => `${n(k)} ${Number(k) === 1 ? word : many}`;
+const RAIL = { crypto: 'Crypto', card: 'Card', paypal: 'PayPal', x402: 'x402', bank: 'Bank' };
+const span = (r, k, days) => sum(days, (d) => r.db.days[d]?.[k]);
+const DAYS30 = Array.from({ length: 30 }, (_, i) => addDays(FROM30, i));
+
+function verdict(r) {
+  const s = r.db.days[DAY], t = r.traffic?.days[DAY];
+  return (s.paid ? `${usd(s.usd)} settled in ${plural(s.paid, 'payment')} (${usd(s.usdOut)} from outside merchants). ` : 'No payments settled. ') +
+    `${plural(s.signups, 'new merchant')}, ` +
+    (s.logins === null ? '' : `${plural(s.logins, 'login')}, `) +
+    `${plural(s.sso, 'CoinPay sign-in')} on other sites` + (t ? `, ${plural(t.visitors, 'visitor')}` : '') + '.';
+}
+
+/** Things worth a look, most serious first. */
+function warnings(r) {
+  const s = r.db.days[DAY], X = r.db.totals, w = [];
+  if (s.payoutChanges >= 20 || s.platform >= 50) w.push(`${plural(s.platform, 'account')} created by partner platforms and ${plural(s.payoutChanges, 'payout wallet change')} in one day. That is the shape of issuer-key abuse: check who made them.`);
+  if (X.stuckNew) w.push(`${plural(X.stuckNew, 'payment')} from the last 7 days paid but not forwarded to the merchant after an hour.`);
+  if (s.hooksFailed) w.push(`${plural(s.hooksFailed, 'merchant webhook')} gave up after retries.`);
+  if (s.expired >= 100) w.push(`${n(s.expired)} payments were opened and never paid, by ${plural(s.openedBiz, 'business', 'businesses')}. Likely automated.`);
+  return w;
+}
+
+function renderHtml(r, meta) {
+  const D = r.db.days, X = r.db.totals, T = r.traffic, s = D[DAY], p = D[PREV], t = T?.days[DAY];
+  const tile = (label, cur, prev, sub, fmt = n) => `<td style="width:25%;background:${SOFT};border-radius:10px;padding:12px 14px;vertical-align:top">
+<div style="font-size:12px;color:${MUTE};text-transform:uppercase;letter-spacing:.04em">${label}</div>
+<div style="font-size:26px;font-weight:700;margin-top:2px;color:${INK}">${fmt(cur)}</div>
+<div style="font-size:12px;color:${prev == null || cur == null ? MUTE : cur > prev ? UP : cur < prev ? DOWN : MUTE}">${prev == null || cur == null ? '&nbsp;' : `${signed(cur - prev, fmt)} vs ${esc(dayLabel(PREV))}`}</div>
+<div style="font-size:11px;color:${MUTE};margin-top:4px">${sub}</div></td>`;
+  const h = (txt) => `<h2 style="font-size:14px;margin:24px 0 8px;border-bottom:2px solid ${LINE};padding-bottom:5px;color:${INK}">${txt}</h2>`;
+  const td = (x, right) => `<td style="padding:6px 8px;border-bottom:1px solid ${LINE};${right ? 'text-align:right;' : ''}font-size:13px">${x}</td>`;
+  const th = (x, right) => `<th style="padding:6px 8px;border-bottom:1px solid ${LINE};${right ? 'text-align:right;' : 'text-align:left;'}font-size:12px;color:${MUTE};font-weight:600">${x}</th>`;
+  const row = (label, value, note = '') => `<tr>${td(label)}${td(`<b>${value}</b>`, true)}${td(`<span style="color:${MUTE}">${note}</span>`)}</tr>`;
+  const table = (rows) => `<table style="width:100%;border-collapse:collapse">${rows.filter(Boolean).join('\n')}</table>`;
+  const small = (x) => `<p style="font-size:12px;color:${MUTE};margin:8px 0 0">${x}</p>`;
+  const pct = (a, b) => (b ? `${((a / b) * 100).toFixed(1)}%` : '·');
+
+  const money = table([
+    row('Settled', usd(s.usd), `${plural(s.paid, 'payment')} · 7 days ${usd(span(r, 'usd', DAYS))} · 30 days ${usd(span(r, 'usd', DAYS30))}`),
+    ...Object.entries(s.rails || {}).map(([k, v]) => row(`&nbsp;&nbsp;${RAIL[k] || esc(k)}`, usd(v.usd), plural(v.n, 'payment'))),
+    s.lnPaid ? row('&nbsp;&nbsp;Lightning', `${n(Math.round(s.lnSats))} sats`, `${plural(s.lnPaid, 'payment')}, not in the USD total`) : '',
+    row('Outside merchants', usd(s.usdOut), `${plural(s.paidOut, 'payment')} · 30 days ${usd(span(r, 'usdOut', DAYS30))}`),
+    row('Our own sites', usd(s.usd - s.usdOut), `${plural(s.paid - s.paidOut, 'payment')} · 30 days ${usd(span(r, 'usd', DAYS30) - span(r, 'usdOut', DAYS30))}`),
+    row('CoinPay fees', usd(s.fees), `${usd(s.feesOut)} from outside merchants · 30 days ${usd(span(r, 'fees', DAYS30))}`),
+    row('Payments opened', n(s.opened), `by ${plural(s.openedBiz, 'business', 'businesses')} · ${n(s.expired)} expired unpaid`),
+    row('Hosted checkouts', n(s.sessions), `${n(s.sessionsPaid)} paid`),
+    row('Invoices', n(s.invoices), `${n(s.invoicesPaid)} paid (${usd(s.invoicesUsd)}) · ${n(X.openInvoices)} open, ${n(X.overdue)} overdue`),
+  ]) + (r.db.paidList.length ? small(`Paid: ${r.db.paidList.map((x) => `${esc(x.name)} ${usd(x.amount)} ${esc(x.via)}${x.ours ? ' (ours)' : ''}${x.status === 'forwarded' ? '' : `, ${esc(x.status.replace('_', ' '))}`}`).join(' · ')}`) : '');
+
+  const methods = Object.entries(s.loginMethods || {}).map(([k, v]) => `${esc(k)} ${n(v)}`).join(' · ');
+  const people = table([
+    row('New merchants', n(s.signups), `7 days ${n(span(r, 'signups', DAYS))} · 30 days ${n(span(r, 'signups', DAYS30))} · ${n(X.merchants)} in all`),
+    row('Test and probe signups', n(s.probes), 'disposable, test-looking or our own addresses'),
+    row('Made by partner platforms', n(s.platform), `accounts created over the API, not people signing up · ${n(X.platform)} in all`),
+    row('Logins', n(s.logins), s.logins === null ? 'not recorded yet on this day' : `${plural(s.loginUsers, 'merchant')}${methods ? ` · ${methods}` : ''}`),
+    row('Sign in with CoinPay', n(s.sso), `${plural(s.ssoUsers, 'person', 'people')} on other sites`),
+    row('New businesses', n(s.businesses), `${n(X.businesses)} in all`),
+    row('New OAuth apps', n(s.oauthApps), `${n(X.oauthApps)} in all`),
+  ]) + (r.db.newMerchants.length ? small(`New: ${r.db.newMerchants.map((m) => `${esc(m.name || '(no name)')} &lt;${esc(m.email)}&gt;${m.biz ? `, ${plural(m.biz, 'business', 'businesses')}` : ''}`).join(' · ')}`) : '')
+    + (r.db.ssoApps.length ? small(`Signed in to: ${r.db.ssoApps.map((a) => `${esc(a.name)} ${n(a.n)}`).join(' · ')}`) : '');
+
+  const visits = t ? table([
+    row('Visitors', n(t.visitors), `${n(t.views)} page views · 7 days ${n(sum(DAYS, (d) => T.days[d].visitors))} · 30 days ${n(T.v30)}`),
+    row('Bots', n(t.bots), 'counted apart, not in visitors'),
+    row('Signup page views', n(t.signupViews), `${pct(s.signups, t.visitors)} of visitors became merchants`),
+  ]) + (T.top.length ? small(`Top pages: ${T.top.map(([a, v]) => `${esc(a)} ${n(v)}`).join(' · ')}`) : '')
+     + (T.refs.length ? small(`From: ${T.refs.map((x) => `${esc(x.h)} ${n(x.n)}`).join(' · ')}`) : '') : '';
+
+  const rest = table([
+    row('Wallets created', n(s.wallets), `${n(s.walletTxs)} wallet transactions · ${n(X.wallets)} wallets in all`),
+    row('Escrows opened', n(s.escrows), `${n(s.escrowsFunded)} funded`),
+    row('Swaps', n(s.swaps), `30 days ${n(span(r, 'swaps', DAYS30))}`),
+    row('Webhooks', n(s.hooks), `${n(s.hooksFailed)} failed · ${n(X.hooksPending)} waiting`),
+    row('Fraud checks logged', n(s.fraud), ''),
+    row('Not forwarded, all time', n(X.stuck + X.forwardFailed), `${n(X.stuck)} stuck · ${n(X.forwardFailed)} failed`),
+  ]);
+
+  const strip = `<table style="width:100%;border-collapse:collapse;margin-top:6px"><tr>${th('Day')}${T ? th('Visitors', true) : ''}${th('Signups', true)}${th('Logins', true)}${th('SSO', true)}${th('Opened', true)}${th('Paid', true)}${th('Settled', true)}${th('Outside', true)}</tr>
+${DAYS.slice().reverse().map((d) => { const v = D[d]; return `<tr>${td(esc(dayLabel(d)))}${T ? td(n(T.days[d].visitors), true) : ''}${td(n(v.signups), true)}${td(n(v.logins), true)}${td(n(v.sso), true)}${td(n(v.opened), true)}${td(n(v.paid), true)}${td(usd(v.usd), true)}${td(usd(v.usdOut), true)}</tr>`; }).join('\n')}</table>`;
+
+  return `<!doctype html><html><head><meta charset="utf-8"></head><body style="margin:0;padding:0;background:#faf9f7;color:${INK};font:14px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif">
+<div style="max-width:760px;margin:0 auto;padding:22px 16px">
+<div style="background:${ACCENT};background:linear-gradient(135deg,#2e1065,${ACCENT});color:#fff;border-radius:14px;padding:18px 20px">
+<div style="font-size:12px;opacity:.8;letter-spacing:.05em;text-transform:uppercase">CoinPay nightly · ${esc(dayLabel(DAY, true))}</div>
+<div style="font-size:22px;font-weight:700;margin:4px 0 6px">${esc(`${usd(s.usd)} settled · ${plural(s.signups, 'new merchant')}${t ? ` · ${plural(t.visitors, 'visitor')}` : ''}`)}</div>
+<div style="font-size:14px;opacity:.92">${esc(verdict(r))}</div>
+</div>
+<div style="background:#fff;border-radius:14px;padding:6px 14px 16px;margin-top:12px;border:1px solid ${LINE}">
+<table style="width:100%;border-collapse:separate;border-spacing:6px 10px"><tr>
+${T ? tile('Visitors', t.visitors, T.days[PREV].visitors, `${n(t.views)} page views`) : ''}
+${tile('Signups', s.signups, p.signups, `${n(X.merchants)} merchants in all`)}
+${s.logins === null ? tile('Sign-ins (SSO)', s.sso, p.sso, plural(s.ssoUsers, 'person', 'people')) : tile('Logins', s.logins, p.logins, `${n(s.sso)} more on other sites`)}
+${tile('Settled', Number(s.usd), Number(p.usd), plural(s.paid, 'payment'), usd)}
+</tr></table>
+${warnings(r).map((w) => `<div style="font-size:13px;margin:6px 6px 0;padding:9px 12px;border-left:3px solid ${AMBER};background:#fef0c7;color:${AMBER}">${esc(w)}</div>`).join('\n')}
+${h('Payments')}${money}
+${h('People')}${people}
+${visits ? h('Traffic') + visits : ''}
+${h('Wallets, escrow and delivery')}${rest}
+${h('Last 7 days')}${strip}
+</div>
+<p style="font-size:11px;color:${MUTE};margin:14px 4px 0">Days are UTC. All-time settled volume ${usd(X.settledUsd)}. Generated ${esc(meta.generatedAt)} on ${esc(hostname())}.${meta.problems.length ? ` Sources skipped: ${esc(meta.problems.join('; '))}.` : ''}</p>
+</div></body></html>`;
+}
+
+function renderText(r, meta) {
+  const s = r.db.days[DAY], X = r.db.totals, t = r.traffic?.days[DAY];
+  return [
+    `CoinPay nightly · ${dayLabel(DAY, true)}`,
+    verdict(r),
+    ...warnings(r).map((w) => `! ${w}`),
+    `Payments: ${usd(s.usd)} settled (${n(s.paid)}), outside merchants ${usd(s.usdOut)} (${n(s.paidOut)}), fees ${usd(s.fees)} · ${n(s.opened)} opened, ${n(s.expired)} expired · checkouts ${n(s.sessions)} (${n(s.sessionsPaid)} paid) · invoices ${n(s.invoices)} (${n(s.invoicesPaid)} paid)`,
+    `30 days: ${usd(span(r, 'usd', DAYS30))} settled, ${usd(span(r, 'usdOut', DAYS30))} outside, ${n(span(r, 'signups', DAYS30))} signups`,
+    `People: ${n(s.signups)} signups (+${n(s.probes)} test, +${n(s.platform)} platform-made) · ${s.logins === null ? 'logins not recorded yet' : `${plural(s.logins, 'login')} by ${n(s.loginUsers)}`} · ${n(s.sso)} CoinPay sign-ins elsewhere by ${n(s.ssoUsers)} · ${n(s.businesses)} new businesses`,
+    t ? `Traffic: ${n(t.visitors)} visitors, ${n(t.views)} views, ${n(t.bots)} bots` : '',
+    `Other: ${n(s.wallets)} wallets · ${n(s.escrows)} escrows · ${n(s.swaps)} swaps · webhooks ${n(s.hooks)} (${n(s.hooksFailed)} failed) · ${n(X.stuck + X.forwardFailed)} not forwarded all-time`,
+    meta.problems.length ? `Sources skipped: ${meta.problems.join('; ')}` : '',
+  ].filter(Boolean).join('\n\n');
+}
+
+function subjectLine(r) {
+  const s = r.db.days[DAY], t = r.traffic?.days[DAY];
+  return `CoinPay ${dayLabel(DAY)}: ${[`${usd(s.usd)} settled`, plural(s.signups, 'signup'), s.logins === null ? null : plural(s.logins, 'login'), t ? plural(t.visitors, 'visitor') : null].filter(Boolean).join(', ')}`;
+}
+
+// ---------------------------------------------------------------- main
+
+async function resend(key, body) {
+  const r = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || !j.id) throw new Error(`Resend ${r.status}: ${JSON.stringify(j).slice(0, 300)}`);
+  return j.id;
+}
+
+async function main() {
+  const t0 = Date.now();
+  const problems = [];
+  const settle = async (name, fn) => { try { return await fn(); } catch (e) { problems.push(`${name} (${e.message.slice(0, 160)})`); return null; } };
+  const [d, tr] = await Promise.all([settle('CoinPay db', db), settle('tracker', traffic)]);
+  if (!d) throw new Error(`the CoinPay database did not answer:\n  ${problems.join('\n  ')}`);
+
+  const r = { db: d, traffic: tr };
+  const meta = { generatedAt: new Date().toISOString().replace('T', ' ').slice(0, 16) + ' UTC', problems };
+  const html = renderHtml(r, meta), text = renderText(r, meta), subject = subjectLine(r);
+
+  mkdirSync(join(DATA_DIR, 'days'), { recursive: true });
+  mkdirSync(join(DATA_DIR, 'out'), { recursive: true });
+  writeFileSync(join(DATA_DIR, 'out', 'latest.html'), html);
+  writeFileSync(join(DATA_DIR, 'out', 'latest.txt'), text);
+  writeFileSync(join(DATA_DIR, 'days', `${DAY}.json`), JSON.stringify({ ...d.days[DAY], totals: d.totals, traffic: tr?.days[DAY] ?? null }));
+
+  if (DRY) {
+    console.log(text);
+    console.log(`\ndry run · subject: ${subject} · wrote ${join(DATA_DIR, 'out', 'latest.html')} · ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+    return;
+  }
+  const key = resendKey();
+  if (!key) throw new Error('no RESEND_API_KEY to send with');
+  const id = await resend(key, { from: FROM, to: TO, subject, html, text });
+  console.log(`sent ${id} to ${TO.join(', ')}: ${subject} (${((Date.now() - t0) / 1000).toFixed(1)}s)`);
+}
+
+main().catch(async (e) => {
+  const msg = String(e && e.stack || e);
+  console.error(`coinpay-nightly: ${msg}`);
+  if (!DRY) {
+    try {
+      const key = resendKey();
+      if (key) await resend(key, { from: FROM, to: TO, subject: 'CoinPay nightly FAILED', text: `The CoinPay report for ${DAY} could not be produced.\n\n${msg}\n\nHost: ${hostname()}` });
+    } catch (e2) { console.error(`coinpay-nightly: could not mail the failure either: ${e2.message}`); }
+    try { execFileSync('alert', ['--key', 'coinpay-nightly', '--every', '12h', `CoinPay nightly failed for ${DAY}: ${String(e?.message || e).slice(0, 120)}`], { stdio: 'ignore', timeout: 60_000 }); } catch {}
+  }
+  process.exit(1);
+});
