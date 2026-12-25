@@ -128,7 +128,7 @@ Check: alert --check" && touch "$ks"
 
 if [ "$check" = 1 ]; then
   [ -n "$apikey" ] || { log "check: no key ($keysrc)"; email "[alert] $host: no smshub alert key: alerts cannot call or text you" "alert --check on $host found no key in $keysrc (vault unreachable or key missing)."; exit 1; }
-  out=$(curl -sS -m 30 -w '\n%{http_code}' "$SMSHUB_URL/api/v1/alerts?limit=1" -H "X-API-Key: $apikey" 2>&1)
+  out=$(curl -sS -m 30 -w '\n%{http_code}' "$SMSHUB_URL/api/v1/alerts?limit=1" -H @<(printf "X-API-Key: %s" "$apikey") 2>&1)
   code=${out##*$'\n'}; out=${out%$'\n'*}
   case "$code" in
     200) rm -f "$STATE/smshub-key-broken.last"; log "check: key ok"; echo "smshub alert key ok"; exit 0 ;;
@@ -152,7 +152,7 @@ body=$(jq -nc --arg m "$msg" --arg s "$severity" --arg t "$to" '{message:$m, sev
 out= code=000
 if [ -n "$apikey" ]; then
   out=$(curl -sS -m 60 -w '\n%{http_code}' -X POST "$SMSHUB_URL/api/v1/alerts" \
-    -H "X-API-Key: $apikey" -H 'Content-Type: application/json' --data "$body" 2>&1)
+    -H @<(printf "X-API-Key: %s" "$apikey") -H 'Content-Type: application/json' --data "$body" 2>&1)
   code=${out##*$'\n'}
   out=${out%$'\n'*}
 fi
