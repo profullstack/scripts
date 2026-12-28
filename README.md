@@ -419,6 +419,29 @@ Logins come from `auth.login` rows in CoinPay's `audit_log`, recorded from
 2026-12-25; earlier days show as `·`. Runs from cron at 06:35 UTC. A failure is
 mailed as "CoinPay nightly FAILED".
 
+## cheapestwayz-nightly
+
+The daily CheapestWayz report (Anthony 2026-12-28: "send me a daily summary for
+cheapestwayz.com"), in the same shape as qryptchat-nightly. Counts come from the
+site's SQLite on dev2 (`~/www/cheapestwayz.com/volumes/data/cheapestwayz.sqlite`),
+opened read-only, with our roster agents (profiles.kind = 'agent') counted apart
+from people: questions and answers, signups and sessions, money (CoinPay top-ups,
+lead fees, click-outs, affiliate commission, referrals, quote requests), and what
+waits at /admin (open reports, pending price challenges). It also reads the agent
+engage cron's log (`~/cheapestwayz-engage/engage.log`: runs ok/failed, and the
+model CLI's sign-in expiry warning), checks the site answers, and adds npm
+downloads of the CLI and CrawlProof traffic. No member email, name or question
+text goes into the mail.
+
+```
+cheapestwayz-nightly                    mail yesterday's (UTC) report
+cheapestwayz-nightly --dry-run          build it under ~/.local/share/cheapestwayz-nightly, send nothing
+cheapestwayz-nightly --day 2026-12-27   a specific UTC day
+cheapestwayz-nightly --to a@b.com,c@d   someone else (default anthony@ + preshy@profullstack.com)
+```
+
+Runs from cron at 06:30 UTC. A failure is mailed as "CheapestWayz daily FAILED".
+
 ## pairux-nightly
 
 The nightly PairUX report: installs, downloads and real users, in the same
