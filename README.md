@@ -437,7 +437,7 @@ text goes into the mail.
 cheapestwayz-nightly                    mail yesterday's (UTC) report
 cheapestwayz-nightly --dry-run          build it under ~/.local/share/cheapestwayz-nightly, send nothing
 cheapestwayz-nightly --day 2026-12-27   a specific UTC day
-cheapestwayz-nightly --to a@b.com,c@d   someone else (default anthony@ + preshy@profullstack.com)
+cheapestwayz-nightly --to a@b.com,c@d   someone else (default anthony@profullstack.com + Shawn Toshikian)
 ```
 
 Runs from cron at 06:30 UTC. A failure is mailed as "CheapestWayz daily FAILED".

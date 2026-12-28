@@ -8,7 +8,7 @@
 //   cheapestwayz-nightly                    send the report for yesterday (UTC)
 //   cheapestwayz-nightly --dry-run          build it, write it under the data dir, send nothing
 //   cheapestwayz-nightly --day 2026-12-27   report a specific UTC day
-//   cheapestwayz-nightly --to a@b.com,c@d   someone else (default anthony@ + preshy@profullstack.com)
+//   cheapestwayz-nightly --to a@b.com,c@d   someone else (default anthony@profullstack.com + Shawn Toshikian)
 //
 // Sources, each of which may fail on its own and is then named in the email:
 //   db       ~/www/cheapestwayz.com/volumes/data/cheapestwayz.sqlite on dev2, opened read-only with
@@ -39,7 +39,7 @@ const DB_FILE = process.env.CWZ_DB || join(homedir(), 'www/cheapestwayz.com/volu
 const ENGAGE_LOG = process.env.CWZ_ENGAGE_LOG || join(homedir(), 'cheapestwayz-engage/engage.log');
 const NPM_PKG = '@profullstack/cheapestwayz';
 const DEFAULT_FROM = 'CheapestWayz daily <pulse@profullstack.com>';
-const DEFAULT_TO = 'anthony@profullstack.com,preshy@profullstack.com';
+const DEFAULT_TO = 'anthony@profullstack.com,sarkisart@hotmail.com'; // Anthony 2026-12-28: Shawn Toshikian, not Preshy
 const STRIP_DAYS = 7;
 
 const args = process.argv.slice(2);
