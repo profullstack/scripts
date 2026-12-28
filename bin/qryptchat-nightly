@@ -7,7 +7,7 @@
 //   qryptchat-nightly                    send the report for yesterday (UTC)
 //   qryptchat-nightly --dry-run          build it, write it under the data dir, send nothing
 //   qryptchat-nightly --day 2026-12-01   report a specific UTC day
-//   qryptchat-nightly --to a@b.com,c@d   someone else (default anthony@ + preshy@profullstack.com)
+//   qryptchat-nightly --to a@b.com,c@d   someone else (default anthony@)
 //
 // Sources, each of which may fail on its own and is then named in the email:
 //   db       the qrypt-chat-supabase-db container on dev2 (apps.buffalo), read-only, through
@@ -37,7 +37,7 @@ const DB_CONTAINER = process.env.QC_DB_CONTAINER || 'qrypt-chat-supabase-db';
 const DB_SSH = process.env.QC_DB_SSH || '';
 const NPM_PKG = '@profullstack/qryptchat';
 const DEFAULT_FROM = 'QryptChat nightly <pulse@profullstack.com>';
-const DEFAULT_TO = 'anthony@profullstack.com,preshy@profullstack.com';
+const DEFAULT_TO = 'anthony@profullstack.com';
 const STRIP_DAYS = 7;
 
 const args = process.argv.slice(2);

@@ -8,7 +8,7 @@
 //   cheapestwayz-nightly                    send the report for yesterday (UTC)
 //   cheapestwayz-nightly --dry-run          build it, write it under the data dir, send nothing
 //   cheapestwayz-nightly --day 2026-12-27   report a specific UTC day
-//   cheapestwayz-nightly --to a@b.com,c@d   someone else (default anthony@profullstack.com + Shawn Toshikian)
+//   cheapestwayz-nightly --to a@b.com,c@d   someone else (default anthony@profullstack.com + Shawn Toshikian (sarkisart@hotmail.com))
 //
 // Sources, each of which may fail on its own and is then named in the email:
 //   db       ~/www/cheapestwayz.com/volumes/data/cheapestwayz.sqlite on dev2, opened read-only with

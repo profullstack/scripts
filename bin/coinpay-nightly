@@ -6,7 +6,7 @@
 //   coinpay-nightly                    send the report for yesterday (UTC)
 //   coinpay-nightly --dry-run          build it, write it under the data dir, send nothing
 //   coinpay-nightly --day 2026-12-01   report a specific UTC day
-//   coinpay-nightly --to a@b.com,c@d   someone else (default anthony@ + preshy@profullstack.com)
+//   coinpay-nightly --to a@b.com,c@d   someone else (default anthony@)
 //
 // Sources, each of which may fail on its own and is then named in the email:
 //   db       the coinpayportal-com-supabase-db container on dev2 (apps.buffalo), read-only, through
@@ -41,7 +41,7 @@ const SITE = process.env.CP_SITE || 'https://coinpayportal.com';
 const DB_CONTAINER = process.env.CP_DB_CONTAINER || 'coinpayportal-com-supabase-db';
 const DB_SSH = process.env.CP_DB_SSH || '';
 const DEFAULT_FROM = 'CoinPay nightly <pulse@profullstack.com>';
-const DEFAULT_TO = 'anthony@profullstack.com,preshy@profullstack.com';
+const DEFAULT_TO = 'anthony@profullstack.com';
 const STRIP_DAYS = 7;
 
 const args = process.argv.slice(2);
