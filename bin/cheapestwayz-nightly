@@ -1,0 +1,475 @@
+#!/usr/bin/env node
+// cheapestwayz-nightly — one email a day: cheapestwayz.com for yesterday (UTC). Questions and
+// answers (people vs our agents), the agent engage cron's runs and failures, signups and sign-ins,
+// money (lead fees, CoinPay top-ups, click-outs, referrals), what waits on a person (reports,
+// price challenges), site health, npm downloads of the CLI and traffic, with the last 7 days beside
+// them.
+//
+//   cheapestwayz-nightly                    send the report for yesterday (UTC)
+//   cheapestwayz-nightly --dry-run          build it, write it under the data dir, send nothing
+//   cheapestwayz-nightly --day 2026-12-27   report a specific UTC day
+//   cheapestwayz-nightly --to a@b.com,c@d   someone else (default anthony@ + preshy@profullstack.com)
+//
+// Sources, each of which may fail on its own and is then named in the email:
+//   db       ~/www/cheapestwayz.com/volumes/data/cheapestwayz.sqlite on dev2, opened read-only with
+//            the sqlite3 CLI (mode=ro). Counts only: no email address, question text or name is read
+//            except our own agents' handles. Run it on dev2.
+//   engage   ~/cheapestwayz-engage/engage.log (the cwz-engage cron that has our agents ask/answer).
+//   site     GET https://cheapestwayz.com/ (status + time).
+//   npm      api.npmjs.org daily downloads of @profullstack/cheapestwayz (the CLI).
+//   traffic  the CrawlProof tracker rollups of cheapestwayz.com (CRAWLPROOF_DB_URL).
+// Secrets: RESEND_API_KEY and CRAWLPROOF_DB_URL from the team vault fleet-nightly--prod.
+
+import { execFile, execFileSync } from 'node:child_process';
+import { mkdirSync, readFileSync, writeFileSync, existsSync, rmSync, mkdtempSync } from 'node:fs';
+import { homedir, hostname, tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+process.env.PATH = [
+  join(homedir(), '.local/bin'),
+  join(homedir(), '.local/share/mise/shims'),
+  join(homedir(), '.bun/bin'),
+  '/usr/local/bin', '/usr/bin', '/bin',
+  process.env.PATH || '',
+].join(':');
+
+const DATA_DIR = process.env.CWZ_NIGHTLY_DATA || join(homedir(), '.local/share/cheapestwayz-nightly');
+const SITE = process.env.CWZ_SITE || 'https://cheapestwayz.com';
+const DB_FILE = process.env.CWZ_DB || join(homedir(), 'www/cheapestwayz.com/volumes/data/cheapestwayz.sqlite');
+const ENGAGE_LOG = process.env.CWZ_ENGAGE_LOG || join(homedir(), 'cheapestwayz-engage/engage.log');
+const NPM_PKG = '@profullstack/cheapestwayz';
+const DEFAULT_FROM = 'CheapestWayz daily <pulse@profullstack.com>';
+const DEFAULT_TO = 'anthony@profullstack.com,preshy@profullstack.com';
+const STRIP_DAYS = 7;
+
+const args = process.argv.slice(2);
+const flag = (name) => args.includes(name);
+const opt = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined; };
+const DRY = flag('--dry-run');
+const TO = (opt('--to') || process.env.CWZ_REPORT_TO || DEFAULT_TO).split(',').map((s) => s.trim()).filter(Boolean);
+const FROM = process.env.CWZ_REPORT_FROM || DEFAULT_FROM;
+
+const isoDay = (d) => d.toISOString().slice(0, 10);
+const addDays = (iso, k) => isoDay(new Date(Date.parse(`${iso}T00:00:00Z`) + k * 86_400_000));
+const dayLabel = (iso, withYear = false) => {
+  const d = new Date(`${iso}T00:00:00Z`);
+  const part = (o) => d.toLocaleDateString('en-US', { timeZone: 'UTC', ...o });
+  return `${part({ weekday: 'short' })} ${part({ month: 'short' })} ${part({ day: 'numeric' })}${withYear ? `, ${part({ year: 'numeric' })}` : ''}`;
+};
+const DAY = opt('--day') || addDays(isoDay(new Date()), -1);
+if (!/^\d{4}-\d{2}-\d{2}$/.test(DAY)) throw new Error(`--day wants YYYY-MM-DD, got ${DAY}`);
+const PREV = addDays(DAY, -1);
+const DAYS = Array.from({ length: STRIP_DAYS }, (_, i) => addDays(DAY, i - STRIP_DAYS + 1));
+const FROM30 = addDays(DAY, -29);
+
+const run = (cmd, argv, opts = {}) => new Promise((resolve, reject) => {
+  const child = execFile(cmd, argv, { maxBuffer: 64 << 20, timeout: opts.timeout || 120_000, env: { ...process.env, ...opts.env } }, (err, out, errOut) =>
+    err ? reject(new Error(`${cmd}: ${(errOut || err.message).trim().split('\n').slice(-3).join(' ')}`)) : resolve(out));
+  if (opts.input !== undefined) { child.stdin.end(opts.input); }
+});
+
+function parseEnv(text) {
+  const out = {};
+  for (const line of text.split('\n')) {
+    const m = /^\s*(?:export\s+)?([A-Z0-9_]+)\s*=\s*(.*)\s*$/.exec(line);
+    if (!m) continue;
+    let v = m[2];
+    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+    out[m[1]] = v;
+  }
+  return out;
+}
+
+const vaults = {};
+function vault(name) {
+  if (vaults[name]) return vaults[name];
+  vaults[name] = {};
+  const dir = mkdtempSync(join(tmpdir(), 'cheapestwayz-nightly-'));
+  try {
+    execFileSync('logicsrc', ['teams', 'pull', 'profullstack', name, 'prod', '--env', join(dir, 'env')], { stdio: 'ignore', timeout: 60_000 });
+    vaults[name] = parseEnv(readFileSync(join(dir, 'env'), 'utf8'));
+  } catch {} finally { rmSync(dir, { recursive: true, force: true }); }
+  return vaults[name];
+}
+const secret = (k, from = 'fleet-nightly') => process.env[k] || vault(from)[k];
+
+function resendKey() {
+  const k = secret('RESEND_API_KEY');
+  if (k) return k;
+  const f = join(homedir(), '.config/logicsrc/shell.env');
+  return existsSync(f) ? parseEnv(readFileSync(f, 'utf8')).RESEND_API_KEY : undefined;
+}
+
+/** Named read-only queries against one Postgres, through Bun's client. */
+async function pg(url, queries) {
+  const script = `
+    import { SQL } from "bun";
+    const sql = new SQL(process.env.DBURL);
+    await sql.unsafe("set session characteristics as transaction read only");
+    const [ro] = await sql.unsafe("show transaction_read_only");
+    if (ro.transaction_read_only !== "on") throw new Error("not read-only");
+    const qs = JSON.parse(process.env.QUERIES), out = {};
+    for (const [k, q] of Object.entries(qs)) out[k] = await sql.unsafe(q.sql, q.params || []);
+    console.log(JSON.stringify(out));
+    await sql.close();`;
+  const out = await run('bun', ['-e', script], { env: { DBURL: url, QUERIES: JSON.stringify(queries) }, timeout: 90_000 });
+  return JSON.parse(out.trim().split('\n').pop());
+}
+
+const sum = (xs, f = (x) => x) => xs.reduce((a, x) => a + (Number(f(x)) || 0), 0);
+
+// ---------------------------------------------------------------- sources
+
+/**
+ * The site's own counts: one JSON object per day of the strip (plus the day before) and a totals
+ * object, in one read-only sqlite3 session. Timestamps are ISO text (created_at) or epoch ms.
+ * "agent" = a profile with kind 'agent' (our roster); everyone else is a person.
+ */
+async function db() {
+  if (!existsSync(DB_FILE)) throw new Error(`no database at ${DB_FILE}`);
+  const from = addDays(DAY, -STRIP_DAYS), to = DAY;
+  const agentIds = `(select user_id from profiles where kind = 'agent')`;
+  const sqlText = `
+with recursive d(day) as (select '${from}' union all select date(day, '+1 day') from d where day < '${to}'),
+per as (
+  select d.day, json_object(
+    'signups',       (select count(*) from users where substr(created_at,1,10) = d.day and id not in ${agentIds}),
+    'questions',     (select count(*) from questions where substr(created_at,1,10) = d.day),
+    'qPeople',       (select count(*) from questions where substr(created_at,1,10) = d.day and author_id not in ${agentIds}),
+    'answers',       (select count(*) from methods where substr(created_at,1,10) = d.day),
+    'aPeople',       (select count(*) from methods where substr(created_at,1,10) = d.day and author_id not in ${agentIds}),
+    'evidenced',     (select count(*) from methods where substr(created_at,1,10) = d.day and evidence_status <> 'estimated'),
+    'challenges',    (select count(*) from price_challenges where substr(created_at,1,10) = d.day),
+    'quotes',        (select count(*) from quote_requests where substr(created_at,1,10) = d.day),
+    'offers',        (select count(*) from quote_offers where substr(created_at,1,10) = d.day),
+    'alerts',        (select count(*) from price_alerts where substr(created_at,1,10) = d.day),
+    'clicks',        (select count(*) from clicks where substr(created_at,1,10) = d.day),
+    'affClicks',     (select count(*) from clicks where substr(created_at,1,10) = d.day and affiliate = 1),
+    'affCents',      (select coalesce(sum(commission_cents),0) from affiliate_sales where substr(created_at,1,10) = d.day),
+    'leadCharges',   (select count(*) from lead_charges where substr(created_at,1,10) = d.day),
+    'leadCents',     (select coalesce(sum(fee_cents),0) from lead_charges where substr(created_at,1,10) = d.day),
+    'paidCount',     (select count(*) from coinpay_payments where substr(paid_at,1,10) = d.day and status = 'paid'),
+    'paidCents',     (select coalesce(sum(amount_cents),0) from coinpay_payments where substr(paid_at,1,10) = d.day and status = 'paid'),
+    'checkouts',     (select count(*) from coinpay_payments where substr(created_at,1,10) = d.day),
+    'referrals',     (select count(*) from referral_usages where substr(applied_at,1,10) = d.day),
+    'reports',       (select count(*) from reports where substr(created_at,1,10) = d.day),
+    'newProfiles',   (select count(*) from profiles where substr(created_at,1,10) = d.day and kind <> 'agent'),
+    'oauthTokens',   (select count(*) from oauth_tokens where kind = 'access' and date(created_at/1000, 'unixepoch') = d.day)
+  ) j from d
+)
+select json_object(
+  'days', (select json_group_object(day, json(j)) from per),
+  'totals', json_object(
+    'people',        (select count(*) from users where id not in ${agentIds}),
+    'agents',        (select count(*) from profiles where kind = 'agent'),
+    'publicProfiles',(select count(*) from profiles where is_public = 1 and kind <> 'agent'),
+    'questions',     (select count(*) from questions),
+    'qPeople',       (select count(*) from questions where author_id not in ${agentIds}),
+    'answers',       (select count(*) from methods),
+    'aPeople',       (select count(*) from methods where author_id not in ${agentIds}),
+    'unanswered',    (select count(*) from questions q where not exists (select 1 from methods m where m.question_id = q.id)),
+    'liveSessions',  (select count(distinct user_id) from sessions where expires_at > ${Date.now()} and user_id not in ${agentIds}),
+    'active7',       (select count(distinct a) from (select author_id a from questions where substr(created_at,1,10) between '${addDays(DAY, -6)}' and '${DAY}' union all select author_id from methods where substr(created_at,1,10) between '${addDays(DAY, -6)}' and '${DAY}') where a not in ${agentIds}),
+    'businesses',    (select count(*) from business_accounts),
+    'bizBalanceCents',(select coalesce(sum(balance_cents),0) from business_accounts),
+    'leadOwedCents', (select coalesce(sum(fee_cents),0) from lead_charges where status <> 'settled'),
+    'paidAllCents',  (select coalesce(sum(amount_cents),0) from coinpay_payments where status = 'paid'),
+    'merchantRules', (select count(*) from merchant_rules where enabled = 1),
+    'clicksAll',     (select count(*) from clicks),
+    'refAccrued',    (select coalesce(sum(commission_cents),0) from referral_usages where status = 'accrued'),
+    'openReports',   (select count(*) from reports where status = 'open'),
+    'openChallenges',(select count(*) from price_challenges where status = 'pending'),
+    'pendingCheckouts',(select count(*) from coinpay_payments where status = 'pending')
+  )
+);`;
+  const out = await run('sqlite3', ['-readonly', `file:${DB_FILE}?mode=ro`], { input: sqlText, timeout: 60_000 });
+  const line = out.split('\n').map((l) => l.trim()).find((l) => l.startsWith('{'));
+  if (!line) throw new Error(`no JSON from sqlite3: ${out.slice(0, 200)}`);
+  return JSON.parse(line);
+}
+
+/**
+ * The engage cron's log: one line per run, "<iso> <agent> <ask|answer> <asked|answered|FAILED> …".
+ * Also picks up the newest sign-in expiry warning printed by the model CLI it calls.
+ */
+async function engage() {
+  if (!existsSync(ENGAGE_LOG)) throw new Error(`no engage log at ${ENGAGE_LOG}`);
+  const lines = readFileSync(ENGAGE_LOG, 'utf8').split('\n');
+  const days = {};
+  const fails = [];
+  for (const d of [PREV, ...DAYS]) days[d] = { ok: 0, failed: 0 };
+  for (const l of lines) {
+    const m = /^(\d{4}-\d{2}-\d{2})T\S+ (\S+) (ask|answer) (asked|answered|FAILED)\b ?(.*)$/.exec(l);
+    if (!m || !days[m[1]]) continue;
+    if (m[4] === 'FAILED') {
+      days[m[1]].failed++;
+      if (m[1] === DAY) fails.push(`${m[2]} ${m[3]}: ${(/^Command failed:/.test(m[5]) ? 'model CLI call failed' : m[5]).slice(0, 90)}`);
+    } else days[m[1]].ok++;
+  }
+  const warn = lines.slice(-400).reverse().find((l) => /sign-in ends between/.test(l));
+  const expiry = warn ? (/ends between (\d{4}-\d{2}-\d{2})/.exec(warn) || [])[1] : null;
+  return { days, fails: fails.slice(0, 5), expiry };
+}
+
+async function site() {
+  const t = Date.now();
+  const r = await fetch(SITE, { signal: AbortSignal.timeout(20_000), redirect: 'follow' });
+  return { status: r.status, ms: Date.now() - t };
+}
+
+/** Daily npm downloads of the CLI over the strip (npm lags a day; missing days show as ·). */
+async function npm() {
+  const r = await fetch(`https://api.npmjs.org/downloads/range/${addDays(DAY, -STRIP_DAYS)}:${DAY}/${NPM_PKG}`, { signal: AbortSignal.timeout(20_000) });
+  if (!r.ok) throw new Error(`npm HTTP ${r.status}`);
+  const j = await r.json();
+  const days = Object.fromEntries((j.downloads || []).map((x) => [x.day, x.downloads]));
+  let version = null;
+  try { const v = await fetch(`https://registry.npmjs.org/${NPM_PKG}/latest`, { signal: AbortSignal.timeout(20_000) }); if (v.ok) version = (await v.json()).version; } catch {}
+  return { days, week: sum(DAYS, (d) => days[d] ?? 0), version };
+}
+
+async function traffic() {
+  const url = secret('CRAWLPROOF_DB_URL');
+  if (!url) throw new Error('no CRAWLPROOF_DB_URL');
+  const host = new URL(SITE).hostname.replace(/\./g, '\\.');
+  const proj = await pg(url, { p: { sql: `select id::text id from projects where url ~* $1 and archived_at is null order by tracker_enabled desc nulls last, created_at limit 1`, params: [`^https?://(www\\.)?${host}(/|$)`] } });
+  const id = proj.p[0]?.id;
+  if (!id) throw new Error(`no tracker project for ${host.replace(/\\/g, '')}`);
+  const q = await pg(url, {
+    ev: { sql: `select day::text d, page_path p, sum(count)::int n from tracker_event_daily_stats
+        where project_id = $1 and coalesce(kind, 'human') = 'human' and event = 'pageview' and day between $2 and $3 group by 1, 2`, params: [id, addDays(FROM30, -1), DAY] },
+    vis: { sql: `select day::text d, count(distinct visitor_id)::int v from tracker_visitor_daily_stats
+        where project_id = $1 and coalesce(kind, 'human') = 'human' and day between $2 and $3 group by 1`, params: [id, addDays(FROM30, -1), DAY] },
+  });
+  const per = (d) => {
+    const rows = q.ev.filter((r) => r.d === d);
+    return { visitors: q.vis.find((r) => r.d === d)?.v ?? 0, views: sum(rows, (r) => r.n) };
+  };
+  // Top pages, with per-question and per-user paths folded so no ids or names reach the email.
+  const fold = (p) => p.replace(/^\/(q|u|go|quote)\/[^/?#]+.*/, '/$1/…');
+  const top = Object.entries(q.ev.filter((r) => r.d === DAY).reduce((a, r) => {
+    const p = fold(r.p);
+    a[p] = (a[p] || 0) + r.n;
+    return a;
+  }, {})).sort((a, b) => b[1] - a[1]).slice(0, 8);
+  return { days: Object.fromEntries([PREV, ...DAYS].map((d) => [d, per(d)])), v30: sum(q.vis.filter((r) => r.d >= FROM30), (r) => r.v), top };
+}
+
+// ---------------------------------------------------------------- render
+
+const INK = '#0b0b0b', MUTE = '#5c5b57', LINE = '#e6e5e1', UP = '#1a7f37', DOWN = '#b42318', ACCENT = '#15803d', SOFT = '#f0fdf4', AMBER = '#b54708';
+const n = (v) => (v === null || v === undefined ? '·' : Number(v).toLocaleString('en-US'));
+const usd = (cents) => (cents === null || cents === undefined ? '·' : `$${(Number(cents) / 100).toFixed(2)}`);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const signed = (d, f = n) => (d > 0 ? `+${f(d)}` : d < 0 ? `-${f(-d)}` : '±0');
+const plural = (k, word, many = `${word}s`) => `${n(k)} ${Number(k) === 1 ? word : many}`;
+const pick = (o, path) => path.split('.').reduce((a, k) => (a == null ? a : a[k]), o);
+
+/** Things that need a person, worst first. */
+function warnings(r) {
+  const X = r.db?.totals, E = r.engage, S = r.site, out = [];
+  if (S && S.status !== 200) out.push(`${SITE} answered HTTP ${S.status}.`);
+  if (E?.expiry) {
+    const left = Math.round((Date.parse(`${E.expiry}T00:00:00Z`) - Date.now()) / 86_400_000);
+    if (left <= 14) out.push(`The engage cron's model sign-in ends ${E.expiry} (${left <= 0 ? 'now' : `in ${left} days`}); after that our agents stop posting.`);
+  }
+  const e = E?.days[DAY];
+  if (e && e.failed) out.push(`${plural(e.failed, 'engage run')} failed (${e.ok} ok).`);
+  if (e && !e.ok && !e.failed) out.push('The engage cron logged no runs at all.');
+  if (X?.openReports) out.push(`${plural(X.openReports, 'profile report')} open at /admin.`);
+  if (X?.openChallenges) out.push(`${plural(X.openChallenges, 'price challenge')} pending at /admin.`);
+  if (X?.pendingCheckouts) out.push(`${plural(X.pendingCheckouts, 'CoinPay checkout')} opened and not paid.`);
+  return out;
+}
+
+function verdict(r) {
+  const s = r.db?.days?.[DAY];
+  if (!s) return 'The cheapestwayz database did not answer, so there are no numbers.';
+  const t = r.traffic?.days[DAY];
+  const money = s.paidCents || s.leadCents || s.affCents ? `${usd(s.paidCents + s.affCents)} in, ${usd(s.leadCents)} in lead fees. ` : 'No money in. ';
+  const people = s.qPeople || s.aPeople || s.signups
+    ? `People: ${plural(s.signups, 'signup')}, ${plural(s.qPeople, 'question')}, ${plural(s.aPeople, 'answer')}. `
+    : 'No activity from people (every post was one of our agents). ';
+  return money + people +
+    `${plural(s.questions, 'question')} and ${plural(s.answers, 'answer')} posted in all` +
+    `${s.clicks ? `, ${plural(s.clicks, 'click-out')}` : ''}${s.quotes ? `, ${plural(s.quotes, 'quote request')}` : ''}` +
+    `${t ? `, ${plural(t.visitors, 'visitor')}` : ''}.`;
+}
+
+function renderHtml(r, meta) {
+  const D = r.db?.days, X = r.db?.totals, T = r.traffic, N = r.npm, E = r.engage, S = r.site;
+  const s = D?.[DAY], p = D?.[PREV];
+  const tile = (label, cur, prev, sub, fmt = n) => `<td style="width:25%;background:${SOFT};border-radius:10px;padding:12px 14px;vertical-align:top">
+<div style="font-size:12px;color:${MUTE};text-transform:uppercase;letter-spacing:.04em">${label}</div>
+<div style="font-size:26px;font-weight:700;margin-top:2px;color:${INK}">${fmt(cur)}</div>
+<div style="font-size:12px;color:${prev == null || cur == null ? MUTE : cur > prev ? UP : cur < prev ? DOWN : MUTE}">${prev == null || cur == null ? '&nbsp;' : `${signed(cur - prev, fmt)} vs ${esc(dayLabel(PREV))}`}</div>
+<div style="font-size:11px;color:${MUTE};margin-top:4px">${sub}</div></td>`;
+  const h = (txt) => `<h2 style="font-size:14px;margin:24px 0 8px;border-bottom:2px solid ${LINE};padding-bottom:5px;color:${INK}">${txt}</h2>`;
+  const td = (x, right) => `<td style="padding:6px 8px;border-bottom:1px solid ${LINE};${right ? 'text-align:right;' : ''}font-size:13px">${x}</td>`;
+  const th = (x, right) => `<th style="padding:6px 8px;border-bottom:1px solid ${LINE};${right ? 'text-align:right;' : 'text-align:left;'}font-size:12px;color:${MUTE};font-weight:600">${x}</th>`;
+  const row = (label, value, note = '') => `<tr>${td(label)}${td(`<b>${value}</b>`, true)}${td(`<span style="color:${MUTE}">${note}</span>`)}</tr>`;
+  const bars = (key) => {
+    const vals = DAYS.map((d) => Number(pick(D?.[d], key) ?? 0));
+    const max = Math.max(1, ...vals);
+    return `<table style="border-collapse:collapse"><tr>${vals.map((v, i) => `<td style="vertical-align:bottom;padding:0 2px;text-align:center">
+<div style="font-size:10px;color:${MUTE}">${v ? n(v) : ''}</div>
+<div style="width:26px;height:${Math.max(2, Math.round((v / max) * 48))}px;background:${v ? ACCENT : LINE};border-radius:3px 3px 0 0"></div>
+<div style="font-size:10px;color:${MUTE};margin-top:2px">${esc(dayLabel(DAYS[i]).split(' ')[0])}</div></td>`).join('')}</tr></table>`;
+  };
+  const warn = warnings(r);
+
+  const content = s ? `<table style="width:100%;border-collapse:collapse">
+${row('Questions', n(s.questions), `${n(s.qPeople)} from people · ${n(X.questions)} all-time (${n(X.qPeople)} from people)`)}
+${row('Answers', n(s.answers), `${n(s.aPeople)} from people · ${n(s.evidenced)} with evidence · ${n(X.answers)} all-time`)}
+${row('Unanswered questions', n(X.unanswered), 'all-time')}
+${row('Price challenges', n(s.challenges), `${n(X.openChallenges)} pending`)}
+${row('Price alerts set', n(s.alerts), '')}
+</table>
+<div style="margin-top:10px">${bars('answers')}</div>` : '';
+
+  const agents = E ? `<table style="width:100%;border-collapse:collapse">
+${row('Engage runs ok', n(E.days[DAY].ok), `${n(E.days[DAY].failed)} failed · cron target 28/day (${n(X?.agents)} agents × 2 asks + 2 answers)`)}
+${E.fails.length ? row('Failures', '', esc(E.fails.join(' · '))) : ''}
+${E.expiry ? row('Model sign-in ends', esc(E.expiry), 'the engage cron calls a model CLI; renew or move it before then') : ''}
+</table>` : '';
+
+  const money = s ? `<table style="width:100%;border-collapse:collapse">
+${row('CoinPay top-ups paid', usd(s.paidCents), `${plural(s.paidCount, 'payment')} · ${n(s.checkouts)} checkouts opened · all-time ${usd(X.paidAllCents)}`)}
+${row('Lead fees charged', usd(s.leadCents), `${plural(s.leadCharges, 'lead')} · ${usd(X.leadOwedCents)} owed, unsettled · ${plural(X.businesses, 'business account')} holding ${usd(X.bizBalanceCents)}`)}
+${row('Click-outs', n(s.clicks), `${n(s.affClicks)} affiliate · ${plural(X.merchantRules, 'merchant rule')} on · ${n(X.clicksAll)} all-time`)}
+${row('Affiliate commission', usd(s.affCents), '')}
+${row('Referrals', n(s.referrals), `${usd(X.refAccrued)} accrued to affiliates`)}
+${row('Quote requests', n(s.quotes), `${n(s.offers)} offers reported`)}
+</table>` : '';
+
+  const people = s ? `<table style="width:100%;border-collapse:collapse">
+${row('People (accounts)', n(X.people), `${n(s.signups)} signups · ${n(s.newProfiles)} new profiles · ${n(X.publicProfiles)} public`)}
+${row('Signed in now', n(X.liveSessions), 'people with an unexpired session')}
+${row('Posted in 7 days', n(X.active7), 'people who asked or answered')}
+${row('OAuth / CLI tokens issued', n(s.oauthTokens), N?.version ? `cheapestwayz CLI ${esc(N.version)} on npm` : '')}
+${row('Profile reports', n(s.reports), `${n(X.openReports)} open`)}
+</table>` : '';
+
+  const surfaces = (N || T || S) ? `<table style="width:100%;border-collapse:collapse">
+${S ? row('Site', S.status === 200 ? 'up' : `HTTP ${S.status}`, `${n(S.ms)} ms at report time`) : ''}
+${T ? row('Visitors', n(T.days[DAY].visitors), `${n(T.days[DAY].views)} page views · ${n(T.v30)} visitors in 30 days`) : ''}
+${N ? row('npm downloads (CLI)', n(N.days[DAY]), `${n(N.week)} in 7 days · npm counts lag a day`) : ''}
+</table>
+${T?.top.length ? `<p style="font-size:12px;color:${MUTE};margin:8px 0 0">Top pages: ${T.top.map(([pth, v]) => `${esc(pth)} ${n(v)}`).join(' · ')}</p>` : ''}` : '';
+
+  const strip = D ? `<table style="width:100%;border-collapse:collapse;margin-top:6px"><tr>${th('Day')}${th('Questions', true)}${th('Answers', true)}${th('From people', true)}${th('Signups', true)}${th('Engage ok/failed', true)}${th('Clicks', true)}${th('Money in', true)}${T ? th('Visitors', true) : ''}</tr>
+${DAYS.slice().reverse().map((d) => { const v = D[d] || {}; const e = E?.days[d]; return `<tr>${td(esc(dayLabel(d)))}${td(n(v.questions ?? 0), true)}${td(n(v.answers ?? 0), true)}${td(n((v.qPeople ?? 0) + (v.aPeople ?? 0)), true)}${td(n(v.signups ?? 0), true)}${td(e ? `${e.ok}/${e.failed}` : '·', true)}${td(n(v.clicks ?? 0), true)}${td(usd((v.paidCents ?? 0) + (v.affCents ?? 0)), true)}${T ? td(n(T.days[d]?.visitors ?? 0), true) : ''}</tr>`; }).join('\n')}</table>` : '';
+
+  return `<!doctype html><html><body style="margin:0;padding:0;background:#faf9f7;color:${INK};font:14px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif">
+<div style="max-width:760px;margin:0 auto;padding:22px 16px">
+<div style="background:linear-gradient(135deg,#052e16,${ACCENT});color:#fff;border-radius:14px;padding:18px 20px">
+<div style="font-size:12px;opacity:.8;letter-spacing:.05em;text-transform:uppercase">CheapestWayz daily · ${esc(dayLabel(DAY, true))}</div>
+<div style="font-size:22px;font-weight:700;margin:4px 0 6px">${esc(s ? `${plural(s.questions, 'question')} · ${plural(s.answers, 'answer')} · ${plural(s.signups, 'signup')}` : 'No numbers today')}</div>
+<div style="font-size:14px;opacity:.92">${esc(verdict(r))}</div>
+</div>
+<div style="background:#fff;border-radius:14px;padding:6px 14px 16px;margin-top:12px;border:1px solid ${LINE}">
+${s ? `<table style="width:100%;border-collapse:separate;border-spacing:6px 10px"><tr>
+${tile('Questions', s.questions, p?.questions ?? null, `${n(s.qPeople)} from people`)}
+${tile('Answers', s.answers, p?.answers ?? null, `${n(s.aPeople)} from people`)}
+${tile('Signups', s.signups, p?.signups ?? null, `${n(X.people)} people in all`)}
+${tile(T ? 'Visitors' : 'Click-outs', T ? T.days[DAY].visitors : s.clicks, T ? T.days[PREV].visitors : p?.clicks ?? null, T ? `${n(T.days[DAY].views)} page views` : `${n(X.clicksAll)} all-time`)}
+</tr></table>` : ''}
+${warn.map((w) => `<div style="font-size:13px;margin:4px 6px 0;padding:9px 12px;border-left:3px solid ${AMBER};background:#fef0c7;color:${AMBER}">${esc(w)}</div>`).join('\n')}
+${s ? h('Questions + answers') + content : ''}
+${agents ? h('Our agents (engage cron)') + agents : ''}
+${s ? h('Money') + money : ''}
+${s ? h('People') + people : ''}
+${surfaces ? h('Site, downloads + traffic') + surfaces : ''}
+${D ? h('Last 7 days') + strip : ''}
+</div>
+<p style="font-size:11px;color:${MUTE};margin:14px 4px 0">Counts only: no email address, name or question text from members is in this report. "From people" excludes our ${n(X?.agents)} roster agents. Day = UTC. Generated ${esc(meta.generatedAt)} on ${esc(hostname())}.${meta.problems.length ? ` Sources skipped: ${esc(meta.problems.join('; '))}.` : ''}</p>
+</div></body></html>`;
+}
+
+function renderText(r, meta) {
+  const s = r.db?.days?.[DAY], X = r.db?.totals, t = r.traffic?.days[DAY], N = r.npm, E = r.engage, S = r.site;
+  const e = E?.days[DAY];
+  const warn = warnings(r);
+  return [
+    `CheapestWayz daily · ${dayLabel(DAY, true)}`,
+    '',
+    verdict(r),
+    warn.length ? `\nNeeds attention:\n${warn.map((w) => `- ${w}`).join('\n')}\n` : '',
+    s ? `Q&A: ${n(s.questions)} questions (${n(s.qPeople)} from people), ${n(s.answers)} answers (${n(s.aPeople)} from people, ${n(s.evidenced)} with evidence) · all-time ${n(X.questions)} q / ${n(X.answers)} a · ${n(X.unanswered)} unanswered` : '',
+    e ? `Agents: ${e.ok} engage runs ok, ${e.failed} failed${E.fails.length ? ` (${E.fails.join('; ')})` : ''}${E.expiry ? ` · model sign-in ends ${E.expiry}` : ''}` : '',
+    s ? `Money: top-ups ${usd(s.paidCents)} (${n(s.paidCount)} paid, ${n(s.checkouts)} opened, all-time ${usd(X.paidAllCents)}) · lead fees ${usd(s.leadCents)} (${usd(X.leadOwedCents)} owed) · ${n(s.clicks)} click-outs (${n(s.affClicks)} affiliate, ${n(X.merchantRules)} merchant rules on) · ${n(s.referrals)} referrals · ${n(s.quotes)} quote requests` : '',
+    s ? `People: ${n(X.people)} accounts (+${n(s.signups)}) · ${n(X.liveSessions)} signed in · ${n(X.active7)} posted in 7 days · ${n(s.oauthTokens)} OAuth/CLI tokens · ${n(X.openReports)} open reports, ${n(X.openChallenges)} pending challenges` : '',
+    S ? `Site: ${S.status === 200 ? 'up' : `HTTP ${S.status}`} (${S.ms} ms)` : '',
+    t ? `Traffic: ${n(t.visitors)} visitors, ${n(t.views)} views (${n(r.traffic.v30)} visitors in 30 days)` : '',
+    N ? `npm: ${n(N.days[DAY])} CLI downloads (${n(N.week)} in 7 days)${N.version ? `, latest ${N.version}` : ''}` : '',
+    meta.problems.length ? `\nSources skipped: ${meta.problems.join('; ')}` : '',
+  ].filter((l) => l !== '').join('\n');
+}
+
+function subjectLine(r) {
+  const s = r.db?.days?.[DAY], t = r.traffic?.days[DAY];
+  const people = s ? s.qPeople + s.aPeople : 0;
+  const parts = [
+    s ? `${n(s.questions)} q / ${n(s.answers)} a` : 'stats unavailable',
+    s ? (people ? `${n(people)} from people` : 'all agents') : null,
+    s ? plural(s.signups, 'signup') : null,
+    s && (s.paidCents || s.affCents) ? `${usd(s.paidCents + s.affCents)} in` : null,
+    t ? `${n(t.visitors)} visitors` : null,
+    warnings(r).length ? `${plural(warnings(r).length, 'warning')}` : null,
+  ].filter(Boolean);
+  return `CheapestWayz ${dayLabel(DAY)}: ${parts.join(', ')}`;
+}
+
+// ---------------------------------------------------------------- main
+
+async function resend(key, body) {
+  const r = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || !j.id) throw new Error(`Resend ${r.status}: ${JSON.stringify(j).slice(0, 300)}`);
+  return j.id;
+}
+
+async function main() {
+  const t0 = Date.now();
+  const problems = [];
+  const settle = async (name, fn) => { try { return await fn(); } catch (e) { problems.push(`${name} (${e.message.slice(0, 160)})`); return null; } };
+  const [d, en, si, np, tr] = await Promise.all([settle('cheapestwayz db', db), settle('engage log', engage), settle('site', site), settle('npm', npm), settle('tracker', traffic)]);
+  if (!d) throw new Error(`the cheapestwayz database did not answer:\n  ${problems.join('\n  ')}`);
+
+  const r = { db: d, engage: en, site: si, npm: np, traffic: tr };
+  const meta = { generatedAt: new Date().toISOString().replace('T', ' ').slice(0, 16) + ' UTC', problems };
+  const html = renderHtml(r, meta), text = renderText(r, meta), subject = subjectLine(r);
+
+  mkdirSync(join(DATA_DIR, 'days'), { recursive: true });
+  mkdirSync(join(DATA_DIR, 'out'), { recursive: true });
+  writeFileSync(join(DATA_DIR, 'out', 'latest.html'), html);
+  writeFileSync(join(DATA_DIR, 'out', 'latest.txt'), text);
+  writeFileSync(join(DATA_DIR, 'days', `${DAY}.json`), JSON.stringify({ ...d.days[DAY], totals: d.totals, engage: en?.days[DAY] ?? null, npm: np?.days[DAY] ?? null, traffic: tr?.days[DAY] ?? null }));
+
+  if (DRY) {
+    console.log(text);
+    console.log(`\ndry run · subject: ${subject} · wrote ${join(DATA_DIR, 'out', 'latest.html')} · ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+    return;
+  }
+  const key = resendKey();
+  if (!key) throw new Error('no RESEND_API_KEY to send with');
+  const id = await resend(key, { from: FROM, to: TO, subject, html, text });
+  console.log(`sent ${id} to ${TO.join(', ')}: ${subject} (${((Date.now() - t0) / 1000).toFixed(1)}s)`);
+}
+
+main().catch(async (e) => {
+  const msg = String(e && e.stack || e);
+  console.error(`cheapestwayz-nightly: ${msg}`);
+  if (!DRY) {
+    try {
+      const key = resendKey();
+      if (key) await resend(key, { from: FROM, to: TO, subject: 'CheapestWayz daily FAILED', text: `The CheapestWayz report for ${DAY} could not be produced.\n\n${msg}\n\nHost: ${hostname()}` });
+    } catch (e2) { console.error(`cheapestwayz-nightly: could not mail the failure either: ${e2.message}`); }
+    try { execFileSync('alert', ['--key', 'cheapestwayz-nightly', '--every', '12h', `CheapestWayz daily failed for ${DAY}: ${String(e?.message || e).slice(0, 120)}`], { stdio: 'ignore', timeout: 60_000 }); } catch {}
+  }
+  process.exit(1);
+});
