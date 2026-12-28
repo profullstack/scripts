@@ -8,7 +8,7 @@
 //   w3bs-nightly --dry-run          build it, write it under the data dir, send nothing
 //   w3bs-nightly --day 2026-10-25   report a specific UTC day (installs and CLI need the
 //                                   nginx logs, which dev2 keeps for ~2 days)
-//   w3bs-nightly --to a@b.com,c@d   someone else (default anthony@ + preshy@profullstack.com)
+//   w3bs-nightly --to a@b.com,c@d   someone else (default anthony@)
 //
 // Sources, each of which may fail on its own and is then named in the email:
 //   nginx    dev2's shared access log, w3bs.org and its subdomains:
@@ -46,7 +46,7 @@ const PDS_DIR = process.env.W3BS_PDS_DIR || join(homedir(), 'www/w3bs.org-social
 const BBS_DB = process.env.W3BS_BBS_DB || join(homedir(), 'www/w3bs.org-bbs/volumes/data/tsbb.db');
 const SITE = 'w3bs.org';
 const DEFAULT_FROM = 'W3BS nightly <pulse@profullstack.com>';
-const DEFAULT_TO = 'anthony@profullstack.com,preshy@profullstack.com';
+const DEFAULT_TO = 'anthony@profullstack.com';
 // Our own egress: dev1 (v4 + v6), dev2, and the boxes enrolled in our fleet (vienna,
 // seed1, dev3, bonita, dev1.w3bs.org), plus docker/wireguard/private ranges.
 const OUR_IPS = (process.env.W3BS_OUR_IPS ||

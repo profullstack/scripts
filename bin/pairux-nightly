@@ -6,7 +6,7 @@
 //   pairux-nightly --dry-run          build it, write it under the data dir, send nothing
 //   pairux-nightly --day 2026-10-16   report a specific UTC day (installs need the
 //                                     nginx logs, which dev2 keeps for ~2 days)
-//   pairux-nightly --to a@b.com,c@d   someone else (default anthony@ + preshy@profullstack.com)
+//   pairux-nightly --to a@b.com,c@d   someone else (default anthony@)
 //
 // The desktop app has no telemetry and no auto-update ping, so "installs" can
 // only be counted where people fetch the bits:
@@ -51,7 +51,7 @@ const REPO = 'profullstack/pairux.com';
 const CHANNEL_REPOS = ['homebrew-pairux', 'scoop-pairux', 'pairux-apt', 'pairux-rpm', 'pairux-nix', 'gentoo-pairux'];
 const NPM_PACKAGES = ['@profullstack/pairux-embed'];
 const DEFAULT_FROM = 'PairUX nightly <pulse@profullstack.com>';
-const DEFAULT_TO = 'anthony@profullstack.com,preshy@profullstack.com';
+const DEFAULT_TO = 'anthony@profullstack.com';
 // Our own egress: dev1 (v4 + v6), dev2, and docker/wireguard ranges.
 const OUR_IPS = (process.env.PAIRUX_OUR_IPS || '67.205.189.229,2604:a880:400:d1:0:4:c3fe:1,23.95.228.174').split(',');
 const OURS = (ip) => OUR_IPS.includes(ip) || /^(10\.|127\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/.test(ip);

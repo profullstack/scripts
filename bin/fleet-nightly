@@ -6,7 +6,7 @@
 //   fleet-nightly --dry-run       build it, write it under the data dir, send nothing
 //   fleet-nightly --day 2026-09-20  report a specific UTC day
 //   fleet-nightly --to a@b.com    someone else (comma-separate several; default
-//                                 anthony@ and preshy@profullstack.com)
+//                                 anthony@profullstack.com)
 //
 // Two kinds of source, every connection read-only:
 //   traffic  the CrawlProof tracker's daily rollups (tracker_event_daily_stats
@@ -61,7 +61,7 @@ const AUTH_PATH = '(login|signin|sign-in|signup|sign-up|register|auth|magic|pass
 const DATA_DIR = process.env.FLEET_NIGHTLY_DATA || join(homedir(), '.local/share/fleet-nightly');
 const DEV2_STATE = process.env.DEV2_FLEET_STATE || join(homedir(), '.local/state/dev2-fleet');
 const DEFAULT_FROM = 'Fleet nightly <pulse@profullstack.com>';
-const DEFAULT_TO = 'anthony@profullstack.com,preshy@profullstack.com';
+const DEFAULT_TO = 'anthony@profullstack.com';
 const STRIP_DAYS = 7;
 
 // ---------------------------------------------------------------- args

@@ -37,7 +37,7 @@ const args = process.argv.slice(2);
 const has = (f) => args.includes(f);
 const val = (f, d) => { const i = args.indexOf(f); return i >= 0 && args[i + 1] ? args[i + 1] : d; };
 
-const DEFAULT_TO = process.env.NICHEDB_REPORT_TO || 'anthony@profullstack.com,preshy@profullstack.com';
+const DEFAULT_TO = process.env.NICHEDB_REPORT_TO || 'anthony@profullstack.com';
 const TO = val('--to', DEFAULT_TO);
 const APP_HOST = process.env.NICHEDB_APP_HOST || 'anthony@dev2.profullstack.com';
 const APP_CONTAINER = process.env.NICHEDB_APP_CONTAINER || 'nichedbdev-app-1';

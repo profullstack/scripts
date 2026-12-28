@@ -8,7 +8,7 @@
 //   threatcrush-nightly --dry-run          build it, write it under the data dir, send nothing
 //   threatcrush-nightly --day 2026-10-26   report a specific UTC day (installs, CLI and
 //                                          heartbeats need the nginx logs, which dev2 keeps ~2 days)
-//   threatcrush-nightly --to a@b.com,c@d   someone else (default anthony@ + preshy@profullstack.com)
+//   threatcrush-nightly --to a@b.com,c@d   someone else (default anthony@)
 //
 // Sources, each of which may fail on its own and is then named in the email:
 //   nginx    dev2's shared access log, threatcrush.com + www: installs = 2xx GET/HEAD of
@@ -49,7 +49,7 @@ const STATE = join(process.env.DEV2_FLEET_STATE || join(homedir(), '.local/state
 const SITE = 'threatcrush.com';
 const NPM_PKG = '@profullstack/threatcrush';
 const DEFAULT_FROM = 'ThreatCrush nightly <pulse@profullstack.com>';
-const DEFAULT_TO = 'anthony@profullstack.com,preshy@profullstack.com';
+const DEFAULT_TO = 'anthony@profullstack.com';
 // Our own egress: dev1 (v4 + v6), dev2, vienna, seed1, bbs, dev3, bonita, plus
 // docker/wireguard/private ranges. The public IPs of servers in our own orgs are added
 // from the DB at run time, so a new box of ours never counts as a customer.

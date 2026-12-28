@@ -7,7 +7,7 @@
 //   pit-nightly                    send the report for yesterday (UTC)
 //   pit-nightly --dry-run          build it, write it under the data dir, send nothing
 //   pit-nightly --day 2026-11-01   report a specific UTC day
-//   pit-nightly --to a@b.com,c@d   someone else (default anthony@ + preshy@profullstack.com)
+//   pit-nightly --to a@b.com,c@d   someone else (default anthony@)
 //
 // Sources, each of which may fail on its own and is then named in the email:
 //   pit      https://pit.world/api/admin/stats.json?day= (PIT_ADMIN_TOKEN). pit.world runs as root
@@ -33,7 +33,7 @@ process.env.PATH = [
 const DATA_DIR = process.env.PIT_NIGHTLY_DATA || join(homedir(), '.local/share/pit-nightly');
 const SITE = process.env.PIT_SITE || 'https://pit.world';
 const DEFAULT_FROM = 'pit.world nightly <pulse@profullstack.com>';
-const DEFAULT_TO = 'anthony@profullstack.com,preshy@profullstack.com';
+const DEFAULT_TO = 'anthony@profullstack.com';
 const STRIP_DAYS = 7;
 
 const args = process.argv.slice(2);

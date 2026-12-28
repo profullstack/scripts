@@ -1,0 +1,258 @@
+#!/usr/bin/env node
+// property-nightly — a per-property nightly traffic summary email, one email
+// per property, for every property on the CrawlProof account that cleared a
+// visitor threshold (default 1,000 human visitors over the last 30 days).
+//
+// Anthony, 2026-12-28: "send nightly summary emails for any properties with
+// over 1k visitors a month" + "send 'em all once now". The per-product
+// nightly scripts (pit/nichedb/coinpay/smshub/...) only cover a handful of
+// properties; this one is generic and covers ANY property with the traffic,
+// straight from the CrawlProof dashboard, so a property crossing 1k/month
+// starts getting a summary without anyone writing a bespoke script.
+//
+// Usage:
+//   property-nightly                 send to anthony@ for every property > 1k/30d
+//   property-nightly --dry-run       print who would be mailed + one sample, send nothing
+//   property-nightly --min 5000      raise the threshold
+//   property-nightly --only pit.world[,r4ck.dev]   just these properties (any traffic)
+//   property-nightly --to a@b,c@d    override recipients (default anthony@profullstack.com)
+//   property-nightly --range 1m      CrawlProof window (1h|4h|1d|1w|1m, default 1m)
+//   property-nightly --json          print the selected properties as JSON, send nothing
+//
+// Secrets: RESEND_API_KEY from the team vault fleet-nightly--prod (logicsrc
+// teams pull), same as fleet-nightly. Traffic from the `crawlproof` CLI, which
+// resolves its own token. Zero dependencies; Node 24 ESM.
+
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, rmSync, existsSync } from 'node:fs';
+import { tmpdir, homedir, hostname } from 'node:os';
+import { join } from 'node:path';
+
+const argv = process.argv.slice(2);
+const has = (f) => argv.includes(f);
+const opt = (f) => { const i = argv.indexOf(f); return i >= 0 ? argv[i + 1] : undefined; };
+
+const DRY = has('--dry-run') || has('-n');
+const JSON_OUT = has('--json');
+const MIN = Number(opt('--min') || process.env.PROPERTY_MIN || 1000);
+const RANGE = opt('--range') || '1m';
+const ONLY = (opt('--only') || '').split(',').map((s) => s.trim()).filter(Boolean);
+const DEFAULT_TO = 'anthony@profullstack.com'; // Anthony 2026-12-28: anthony@ only, no preshy
+const TO = (opt('--to') || process.env.PROPERTY_REPORT_TO || DEFAULT_TO).split(',').map((s) => s.trim()).filter(Boolean);
+const DEFAULT_FROM = 'Property nightly <pulse@profullstack.com>';
+const FROM = process.env.PROPERTY_REPORT_FROM || DEFAULT_FROM;
+const DATA_DIR = join(homedir(), '.local/share/property-nightly');
+
+// ------------------------------------------------------------- secrets
+function parseEnv(text) {
+  const out = {};
+  for (const line of text.split('\n')) {
+    const m = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/);
+    if (!m) continue;
+    let v = m[2].trim();
+    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+    out[m[1]] = v;
+  }
+  return out;
+}
+
+function resendKey() {
+  if (process.env.RESEND_API_KEY) return process.env.RESEND_API_KEY;
+  const dir = mkdtempSync(join(tmpdir(), 'property-nightly-'));
+  try {
+    execFileSync('logicsrc', ['teams', 'pull', 'profullstack', 'fleet-nightly', 'prod', '--env', join(dir, 'env')], {
+      stdio: ['ignore', 'ignore', 'ignore'], timeout: 60_000,
+    });
+    const pulled = parseEnv(readFileSync(join(dir, 'env'), 'utf8'));
+    if (pulled.RESEND_API_KEY) return pulled.RESEND_API_KEY;
+  } catch { /* fall through */ } finally { rmSync(dir, { recursive: true, force: true }); }
+  const f = join(homedir(), '.config/logicsrc/shell.env');
+  if (existsSync(f)) { const v = parseEnv(readFileSync(f, 'utf8')).RESEND_API_KEY; if (v) return v; }
+  return undefined;
+}
+
+// ------------------------------------------------------------- traffic
+function crawlproofDashboard() {
+  const raw = execFileSync('crawlproof', ['dashboard', `--range=${RANGE}`, '--who=humans', '--sort=visitors', '--json'], {
+    encoding: 'utf8', timeout: 180_000, maxBuffer: 64 * 1024 * 1024,
+  });
+  return JSON.parse(raw);
+}
+
+// The dashboard occasionally returns a known-busy site (e.g. rssamp.com) with
+// visitors:0 and empty series — a transient aggregation flap, not reality.
+// Read it a few times and keep, per site, the read with the most visitors, so
+// a momentary zero never excludes a real property. READS=1 disables this.
+function readDashboardMerged() {
+  const tries = Math.max(1, Number(process.env.PROPERTY_READS || 3));
+  const best = new Map(); // site -> site object with the highest visitors seen
+  let last = null;
+  for (let i = 0; i < tries; i++) {
+    let data;
+    try { data = crawlproofDashboard(); } catch (e) { if (i === tries - 1 && !best.size) throw e; continue; }
+    last = data;
+    for (const s of (data.sites || [])) {
+      const cur = best.get(s.site);
+      if (!cur || (s.visitors || 0) > (cur.visitors || 0)) best.set(s.site, s);
+    }
+    // stop early once nobody we care about is reading zero
+    if (tries > 1 && i < tries - 1) {
+      const anyZero = [...best.values()].some((s) => isProperty(s) && (s.visitors || 0) === 0);
+      if (!anyZero && i >= 1) break;
+    }
+  }
+  return { sites: [...best.values()], errors: (last && last.errors) || [] };
+}
+
+// A real property has a hostname (a dot) and is not the synthetic aggregate row.
+function isProperty(s) {
+  return s && typeof s.site === 'string' && s.site.includes('.') && s.site.toLowerCase() !== 'fleet';
+}
+
+// ------------------------------------------------------------- render
+const n = (x) => Number(x || 0).toLocaleString('en-US');
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const WINDOW = { '1h': 'last hour', '4h': 'last 4 hours', '1d': 'last day', '1w': 'last 7 days', '1m': 'last 30 days' }[RANGE] || RANGE;
+
+function sparkRow(series) {
+  const days = (series || []).slice(-14);
+  if (!days.length) return '';
+  const max = Math.max(1, ...days.map((d) => d.humans || 0));
+  const cells = days.map((d) => {
+    const h = Math.round(((d.humans || 0) / max) * 34) + 2;
+    const title = `${d.date}: ${n(d.humans || 0)} human`;
+    return `<td title="${title}" style="vertical-align:bottom;padding:0 1px"><div style="width:14px;height:${h}px;background:#6366f1;border-radius:2px 2px 0 0"></div></td>`;
+  }).join('');
+  return `<table role="presentation" cellpadding="0" cellspacing="0" style="margin:6px 0 2px"><tr>${cells}</tr></table>
+    <div style="font:11px -apple-system,Segoe UI,Roboto,sans-serif;color:#9ca3af">human visits · last ${days.length} days</div>`;
+}
+
+function listRows(title, items, max = 6) {
+  const rows = (items || []).slice(0, max).map((i) =>
+    `<tr><td style="padding:2px 10px 2px 0;color:#374151;font:13px -apple-system,Segoe UI,Roboto,sans-serif">${esc(i.label)}</td>
+      <td style="padding:2px 0;text-align:right;color:#111827;font:600 13px -apple-system,Segoe UI,Roboto,sans-serif">${n(i.value)}</td></tr>`).join('');
+  if (!rows) return '';
+  return `<div style="margin-top:14px"><div style="font:600 12px -apple-system,Segoe UI,Roboto,sans-serif;color:#6b7280;text-transform:uppercase;letter-spacing:.04em;margin-bottom:4px">${esc(title)}</div>
+    <table role="presentation" cellpadding="0" cellspacing="0" style="width:100%">${rows}</table></div>`;
+}
+
+function renderHtml(s, meta) {
+  const sc = s.score || {};
+  const mix = s.mix || {};
+  const scoreColor = (sc.score ?? 0) >= 50 ? '#16a34a' : (sc.score ?? 0) >= 25 ? '#d97706' : '#dc2626';
+  const comps = [...(sc.viralComponents || []), ...(sc.riskComponents || [])]
+    .filter((c) => c && c.detail)
+    .slice(0, 8)
+    .map((c) => `<tr><td style="padding:1px 10px 1px 0;color:#6b7280;font:12px -apple-system,sans-serif">${esc(c.label)}</td>
+      <td style="padding:1px 0;color:#374151;font:12px -apple-system,sans-serif">${esc(c.detail)}</td></tr>`).join('');
+  const humanShare = mix.events ? Math.round(((mix.humans || 0) / mix.events) * 100) : null;
+  return `<!doctype html><html><body style="margin:0;background:#f3f4f6;padding:20px">
+  <table role="presentation" cellpadding="0" cellspacing="0" style="max-width:640px;margin:0 auto;background:#fff;border-radius:14px;overflow:hidden;box-shadow:0 1px 3px rgba(0,0,0,.08)">
+    <tr><td style="padding:22px 26px;background:linear-gradient(135deg,#4f46e5,#7c3aed)">
+      <div style="font:700 20px -apple-system,Segoe UI,Roboto,sans-serif;color:#fff">${esc(s.site)}</div>
+      <a href="${esc(s.url || 'https://' + s.site)}" style="font:13px -apple-system,sans-serif;color:#e0e7ff;text-decoration:none">${esc(s.url || 'https://' + s.site)}</a>
+    </td></tr>
+    <tr><td style="padding:22px 26px">
+      <table role="presentation" cellpadding="0" cellspacing="0" style="width:100%"><tr>
+        <td style="vertical-align:top">
+          <div style="font:800 34px -apple-system,Segoe UI,Roboto,sans-serif;color:#111827;line-height:1">${n(s.visitors)}</div>
+          <div style="font:12px -apple-system,sans-serif;color:#6b7280">human visitors · ${WINDOW}</div>
+        </td>
+        <td style="vertical-align:top;text-align:right">
+          <div style="font:800 34px -apple-system,Segoe UI,Roboto,sans-serif;color:#111827;line-height:1">${n(s.pageviews)}</div>
+          <div style="font:12px -apple-system,sans-serif;color:#6b7280">pageviews</div>
+        </td>
+      </tr></table>
+      ${sparkRow(s.series)}
+      ${Number.isFinite(sc.score) ? `<div style="margin-top:14px;padding:10px 12px;background:#f9fafb;border-radius:10px">
+        <span style="font:700 16px -apple-system,sans-serif;color:${scoreColor}">Score ${(sc.score).toFixed(0)}/100</span>
+        ${humanShare != null ? `<span style="font:12px -apple-system,sans-serif;color:#6b7280"> · ${humanShare}% human of ${n(mix.events)} hits</span>` : ''}
+        ${comps ? `<table role="presentation" cellpadding="0" cellspacing="0" style="margin-top:6px">${comps}</table>` : ''}
+      </div>` : ''}
+      ${listRows('Top sources', s.sources)}
+      ${listRows('Top referrers', s.referrers)}
+      ${listRows('Top pages', s.pages)}
+    </td></tr>
+    <tr><td style="padding:14px 26px;border-top:1px solid #f0f0f0;font:11px -apple-system,sans-serif;color:#9ca3af">
+      property-nightly · ${esc(meta.generatedAt)} · threshold ${n(MIN)} visitors/${WINDOW} · ${esc(hostname())}
+    </td></tr>
+  </table></body></html>`;
+}
+
+function renderText(s) {
+  const L = [];
+  L.push(`${s.site} — ${n(s.visitors)} human visitors, ${n(s.pageviews)} pageviews (${WINDOW})`);
+  L.push(s.url || 'https://' + s.site);
+  if (s.score && Number.isFinite(s.score.score)) L.push(`Score ${s.score.score.toFixed(0)}/100`);
+  const top = (t, a) => { if (a && a.length) { L.push(''); L.push(t + ':'); for (const i of a.slice(0, 6)) L.push(`  ${i.label}: ${n(i.value)}`); } };
+  top('Top sources', s.sources);
+  top('Top referrers', s.referrers);
+  top('Top pages', s.pages);
+  return L.join('\n');
+}
+
+// ------------------------------------------------------------- send
+async function resend(key, body) {
+  const r = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || !j.id) throw new Error(`Resend ${r.status}: ${JSON.stringify(j).slice(0, 300)}`);
+  return j.id;
+}
+
+const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+
+// ------------------------------------------------------------- main
+async function main() {
+  const t0 = Date.now();
+  const data = readDashboardMerged();
+  let props = (data.sites || []).filter(isProperty);
+  if (ONLY.length) props = props.filter((s) => ONLY.includes(s.site));
+  else props = props.filter((s) => (s.visitors || 0) >= MIN);
+  props.sort((a, b) => (b.visitors || 0) - (a.visitors || 0));
+
+  const meta = { generatedAt: new Date().toISOString().replace('T', ' ').slice(0, 16) + ' UTC' };
+
+  if (JSON_OUT) {
+    console.log(JSON.stringify(props.map((s) => ({ site: s.site, visitors: s.visitors, pageviews: s.pageviews })), null, 1));
+    return;
+  }
+
+  mkdirSync(DATA_DIR, { recursive: true });
+  console.log(`property-nightly: ${props.length} properties ${ONLY.length ? '(--only)' : `> ${n(MIN)} visitors/${WINDOW}`}, to ${TO.join(', ')}`);
+  for (const s of props) console.log(`  ${String(n(s.visitors)).padStart(9)}  ${s.site}`);
+
+  if (DRY) {
+    if (props[0]) {
+      writeFileSync(join(DATA_DIR, 'sample.html'), renderHtml(props[0], meta));
+      console.log(`\n--- sample (${props[0].site}) ---\n${renderText(props[0])}\n`);
+      console.log(`dry run · wrote ${join(DATA_DIR, 'sample.html')} · ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+    }
+    return;
+  }
+
+  const key = resendKey();
+  if (!key) throw new Error('no RESEND_API_KEY to send with');
+  const sent = [];
+  const failed = [];
+  for (const s of props) {
+    const subject = `${s.site}: ${n(s.visitors)} visitors (${WINDOW})`;
+    try {
+      const id = await resend(key, { from: FROM, to: TO, subject, html: renderHtml(s, meta), text: renderText(s) });
+      sent.push({ site: s.site, id });
+      console.log(`  sent ${id}  ${s.site}`);
+    } catch (e) {
+      failed.push({ site: s.site, error: String(e && e.message || e) });
+      console.error(`  FAILED  ${s.site}: ${e && e.message || e}`);
+    }
+    await sleep(600); // stay under Resend's rate limit
+  }
+  writeFileSync(join(DATA_DIR, 'last-run.json'), JSON.stringify({ meta, min: MIN, range: RANGE, to: TO, sent, failed }, null, 1));
+  console.log(`\nproperty-nightly: sent ${sent.length}/${props.length}${failed.length ? `, ${failed.length} failed` : ''} (${((Date.now() - t0) / 1000).toFixed(1)}s)`);
+  if (failed.length && sent.length === 0) process.exit(1);
+}
+
+main().catch((e) => { console.error(`property-nightly: ${String(e && e.stack || e)}`); process.exit(1); });

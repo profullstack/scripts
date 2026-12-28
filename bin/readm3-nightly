@@ -6,7 +6,7 @@
 //   readm3-nightly                    send the report for yesterday (UTC)
 //   readm3-nightly --dry-run          build it, write it under the data dir, send nothing
 //   readm3-nightly --day 2026-10-27   report a specific UTC day
-//   readm3-nightly --to a@b.com,c@d   someone else (default anthony@ + preshy@profullstack.com)
+//   readm3-nightly --to a@b.com,c@d   someone else (default anthony@)
 //
 // Sources, each of which may fail on its own and is then named in the email:
 //   readm3   the prod SQLite on dev2 (READM3_SQLITE, default the compose volume), opened
@@ -39,7 +39,7 @@ const SITE = 'readm3.com';
 const NPM = '@profullstack/readm3';
 const REPO = 'profullstack/readm3';
 const DEFAULT_FROM = 'readm3 nightly <pulse@profullstack.com>';
-const DEFAULT_TO = 'anthony@profullstack.com,preshy@profullstack.com';
+const DEFAULT_TO = 'anthony@profullstack.com';
 // The plan, as src/blob-store.ts has it (prod sets no READM3_FREE_STORAGE_BYTES override).
 const GiB = 1024 ** 3;
 const FREE_BYTES = Number(process.env.READM3_FREE_STORAGE_BYTES) || 5 * GiB;
