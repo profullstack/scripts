@@ -1,0 +1,492 @@
+#!/usr/bin/env node
+// fleet-weekly — one email a week: every property's traffic and user
+// acquisition for the last 7 full UTC days against the 7 before.
+//
+//   fleet-weekly                    send the report for the week ending yesterday (UTC)
+//   fleet-weekly --dry-run          build it, write it under the data dir, send nothing
+//   fleet-weekly --end 2026-12-27   report the 7 days ending on that UTC day
+//   fleet-weekly --to a@b.com       someone else (comma-separate several; default
+//                                   anthony@ and preshy@profullstack.com)
+//
+// Asked for on 2026-12-28: "stats for all properties with traffic and user
+// acquisition at least weekly". fleet-nightly is the daily pulse over a fixed
+// list; scorecard is the Friday fleet read with only the top sites. This one is
+// the whole table: every CrawlProof tracker project we own plus every property
+// with its own accounts database, one row each.
+//
+// Per property, every connection read-only:
+//   visitors   distinct human visitor ids in the week (tracker_visitor_daily_stats),
+//              and the engaged share of them. Human by the tracker's own label, so
+//              swarm and broker traffic that passes as human is still in it: the
+//              engaged column is the honest one.
+//   acquired   human pageviews whose referrer is outside the fleet, split into
+//              search / ai / social / other referral, from tracker_event_daily_stats.
+//              Our own properties referring to each other (and a site referring to
+//              itself) are "internal" and are never counted as acquisition.
+//   accounts   auth.users: signups by created_at, active users = users whose
+//              last_sign_in_at falls in the week (exact at send time for this week,
+//              a floor for the week before, since a returning user moves forward),
+//              and the running total.
+//
+// Each source may fail on its own and is then named in the report; only a report
+// with no source at all is a failure, which is mailed and alerted.
+//
+// Secrets: team vault `fleet-nightly--prod` (the same one fleet-nightly reads),
+// unless already in the environment: CRAWLPROOF_DB_URL, CRAWLPROOF_TOKEN,
+// RESEND_API_KEY.
+
+import { execFile, execFileSync } from 'node:child_process';
+import { mkdirSync, readFileSync, readdirSync, writeFileSync, existsSync, rmSync, mkdtempSync } from 'node:fs';
+import { homedir, hostname, tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+process.env.PATH = [
+  join(homedir(), '.local/bin'),
+  join(homedir(), '.local/share/mise/shims'),
+  '/usr/local/bin', '/usr/bin', '/bin',
+].join(':');
+
+const DATA_DIR = process.env.FLEET_WEEKLY_DATA || join(homedir(), '.local/share/fleet-weekly');
+const DEV2_STATE = process.env.DEV2_FLEET_STATE || join(homedir(), '.local/state/dev2-fleet');
+const FROM = 'Fleet weekly <pulse@profullstack.com>';
+const DEFAULT_TO = 'anthony@profullstack.com,preshy@profullstack.com';
+// Tracked by our CrawlProof account but not ours to report: a client site and a
+// site we must never list (standing rules).
+const EXCLUDE = new Set(['vu1nz.com', 'tomahawkedison.com']);
+
+// ---------------------------------------------------------------- args
+
+const args = process.argv.slice(2);
+const flag = (name) => args.includes(name);
+const opt = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined; };
+const DRY = flag('--dry-run');
+const TO = (opt('--to') || process.env.FLEET_WEEKLY_TO || DEFAULT_TO).split(',').map((s) => s.trim()).filter(Boolean);
+
+const isoDay = (d) => d.toISOString().slice(0, 10);
+const addDays = (iso, n) => isoDay(new Date(Date.parse(`${iso}T00:00:00Z`) + n * 86_400_000));
+const END = opt('--end') || addDays(isoDay(new Date()), -1);
+if (!/^\d{4}-\d{2}-\d{2}$/.test(END)) { console.error(`fleet-weekly: --end wants YYYY-MM-DD, got ${END}`); process.exit(2); }
+const START = addDays(END, -6);       // this week: START..END
+const PREV_END = addDays(END, -7);
+const PREV_START = addDays(END, -13); // last week: PREV_START..PREV_END
+const label = (iso) => new Date(`${iso}T00:00:00Z`).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
+const RANGE = `${label(START)} to ${label(END)}`;
+
+// ---------------------------------------------------------------- channels
+
+const SEARCH = /(^|\.)(google\.[a-z.]+|bing\.com|duckduckgo\.com|kagi\.com|search\.brave\.com|yandex\.[a-z]+|baidu\.com|ecosia\.org|startpage\.com|search\.yahoo\.com|yahoo\.com|qwant\.com|naver\.com|seznam\.cz|mojeek\.com)$|googlequicksearchbox/;
+const EMAIL = /^(mail\.google\.com|com\.google\.android\.gm|outlook\.(live|office)\.com|mail\.yahoo\.com|mail\.proton\.me)$/;
+const AI = /(^|\.)(chatgpt\.com|openai\.com|perplexity\.ai|claude\.ai|gemini\.google\.com|copilot\.microsoft\.com|meta\.ai|you\.com|phind\.com|poe\.com|deepseek\.com|grok\.com|mistral\.ai)$/;
+const SOCIAL = /(^|\.)(reddit\.com|t\.co|x\.com|twitter\.com|bsky\.app|linkedin\.com|lnkd\.in|facebook\.com|instagram\.com|youtube\.com|news\.ycombinator\.com|threads\.net|tiktok\.com|mastodon\.[a-z.]+|fosstodon\.org|lemmy\.[a-z.]+|discord\.com|telegram\.org|t\.me|pinterest\.com|quora\.com|dev\.to|medium\.com)$|^com\.reddit\.frontpage$|^com\.(twitter|linkedin|facebook)\./;
+// Everything we run sits under one of these, whatever the tracker calls it.
+const OUR_ZONES = /(^|\.)(pit\.world|profullstack\.com|w3bs\.org|c0mpute\.com)$/;
+
+/** Which channel one referrer host is, as seen from one site. */
+export function channel(ref, site, ours) {
+  const r = String(ref || '').toLowerCase().replace(/^www\./, '');
+  if (!r || r === 'newtab' || r === 'about:blank') return 'direct';
+  if (r === site || r.endsWith(`.${site}`) || site.endsWith(`.${r}`) || ours.has(r) || OUR_ZONES.test(r)) return 'internal';
+  if (EMAIL.test(r)) return 'referral';
+  if (AI.test(r)) return 'ai';
+  if (SEARCH.test(r)) return 'search';
+  if (SOCIAL.test(r)) return 'social';
+  return 'referral';
+}
+const ACQ = ['search', 'ai', 'social', 'referral'];
+
+// ---------------------------------------------------------------- secrets
+
+function parseEnv(text) {
+  const out = {};
+  for (const line of text.split('\n')) {
+    const m = line.match(/^\s*(?:export\s+)?([A-Z0-9_]+)\s*=\s*(.*)\s*$/);
+    if (!m) continue;
+    let v = m[2];
+    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+    out[m[1]] = v;
+  }
+  return out;
+}
+
+function loadSecrets() {
+  const s = {
+    CRAWLPROOF_DB_URL: process.env.CRAWLPROOF_DB_URL,
+    RESEND_API_KEY: process.env.RESEND_API_KEY,
+    CRAWLPROOF_TOKEN: process.env.CRAWLPROOF_TOKEN,
+  };
+  const missing = () => Object.keys(s).filter((k) => !s[k]);
+  if (missing().length) {
+    const dir = mkdtempSync(join(tmpdir(), 'fleet-weekly-'));
+    try {
+      execFileSync('logicsrc', ['teams', 'pull', 'profullstack', 'fleet-nightly', 'prod', '--env', join(dir, 'env')], {
+        stdio: ['ignore', 'ignore', 'ignore'], timeout: 60_000,
+      });
+      const pulled = parseEnv(readFileSync(join(dir, 'env'), 'utf8'));
+      for (const k of missing()) if (pulled[k]) s[k] = pulled[k];
+    } catch {
+      // fall through to local fallbacks; the report names what it lacks
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  if (!s.CRAWLPROOF_TOKEN) {
+    const f = join(homedir(), '.crawlproof.json');
+    if (existsSync(f)) try { s.CRAWLPROOF_TOKEN = JSON.parse(readFileSync(f, 'utf8')).token; } catch {}
+  }
+  if (!s.RESEND_API_KEY) {
+    const f = join(homedir(), '.config/logicsrc/shell.env');
+    if (existsSync(f)) s.RESEND_API_KEY = parseEnv(readFileSync(f, 'utf8')).RESEND_API_KEY;
+  }
+  return s;
+}
+
+// ---------------------------------------------------------------- sources
+
+// Node has no Postgres client and this script has no dependencies, so the
+// queries go through Bun's: one bun process, one read-only session per job,
+// a { rows } or { error } back for each, so one dead database is just named.
+const PG_RUNNER = `
+const jobs = JSON.parse(await Bun.stdin.text());
+const run = async (j) => {
+  const db = new Bun.SQL(j.url, { max: 1, connectionTimeout: 20, idleTimeout: 5 });
+  try {
+    await db.unsafe('set session characteristics as transaction read only');
+    await db.unsafe("set statement_timeout = '180s'");
+    const [ro] = await db.unsafe('show transaction_read_only');
+    if (ro.transaction_read_only !== 'on') throw new Error('session is not read-only');
+    return { rows: [...(await db.unsafe(j.query))] };
+  } catch (e) {
+    return { error: String((e && e.message) || e) };
+  } finally {
+    await db.close().catch(() => {});
+  }
+};
+process.stdout.write(JSON.stringify(await Promise.all(jobs.map(run))));
+`;
+
+async function pgJobs(jobs) {
+  if (!jobs.length) return [];
+  const { stdout } = await new Promise((resolve, reject) => {
+    const child = execFile('bun', ['-e', PG_RUNNER], { timeout: 600_000, maxBuffer: 64 << 20 }, (err, stdout, stderr) => {
+      if (err) reject(new Error(`bun: ${String(stderr || err.message).trim().slice(0, 300)}`));
+      else resolve({ stdout });
+    });
+    child.stdin.end(JSON.stringify(jobs));
+  });
+  return JSON.parse(stdout);
+}
+
+const hostOf = (url) => { try { return new URL(url).hostname.replace(/^www\./, '').toLowerCase(); } catch { return null; } };
+const q = (v) => `'${String(v).replace(/'/g, "''")}'`;
+
+async function trackerSites(token) {
+  const r = await fetch('https://crawlproof.com/api/tracker/v1/sites', { headers: { Authorization: `Bearer ${token}` } });
+  const text = await r.text();
+  if (!r.ok) throw new Error(`crawlproof sites -> ${r.status}: ${text.slice(0, 160)}`);
+  const out = new Map();
+  for (const s of JSON.parse(text).sites || []) {
+    const host = hostOf(s.url) || String(s.name || '').toLowerCase();
+    if (host && !EXCLUDE.has(host) && !out.has(host)) out.set(host, s.id);
+  }
+  return out;
+}
+
+const visitorsQuery = (ids) => `
+  select project_id::text as id,
+    count(distinct visitor_id) filter (where day >= '${START}') ::int as v,
+    count(distinct visitor_id) filter (where day >= '${START}' and engaged) ::int as e,
+    count(distinct visitor_id) filter (where day <= '${PREV_END}') ::int as pv,
+    count(distinct visitor_id) filter (where day <= '${PREV_END}' and engaged) ::int as pe
+  from tracker_visitor_daily_stats
+  where project_id in (${ids.map(q).join(',')}) and day between '${PREV_START}' and '${END}'
+    and coalesce(kind, 'human') = 'human'
+  group by 1`;
+
+const referrersQuery = (ids) => `
+  select project_id::text as id, coalesce(referrer_host, '') as ref, (day >= '${START}') as cur,
+    sum(count)::int as n
+  from tracker_event_daily_stats
+  where project_id in (${ids.map(q).join(',')}) and day between '${PREV_START}' and '${END}'
+    and event = 'pageview' and coalesce(kind, 'human') = 'human'
+  group by 1, 2, 3`;
+
+const AUTH_QUERY = () => `
+  select (select count(*) from auth.users)::int as total,
+    (select count(*) from auth.users where created_at >= '${START}' and created_at < '${addDays(END, 1)}')::int as s,
+    (select count(*) from auth.users where created_at >= '${PREV_START}' and created_at < '${START}')::int as ps,
+    (select count(*) from auth.users where last_sign_in_at >= '${START}' and last_sign_in_at < '${addDays(END, 1)}')::int as a,
+    (select count(*) from auth.users where last_sign_in_at >= '${PREV_START}' and last_sign_in_at < '${START}')::int as pa`;
+
+/** Every property with its own accounts database on dev2 (dev2 fleet kit state). */
+function dev2Stacks(dir = DEV2_STATE) {
+  const out = new Map();
+  let files = [];
+  try { files = readdirSync(dir).filter((f) => f.endsWith('.json')); } catch { return out; }
+  for (const f of files) {
+    try {
+      const st = JSON.parse(readFileSync(join(dir, f), 'utf8'));
+      const host = String(st.site || '').toLowerCase().replace(/^www\./, '');
+      if (host && st.sb_database_url && !EXCLUDE.has(host)) out.set(host, st.sb_database_url);
+    } catch { /* half-written state is the kit's business */ }
+  }
+  return out;
+}
+
+async function collect(secrets) {
+  const problems = [];
+  let sites = new Map();
+  let trafficError = null;
+  try {
+    if (!secrets.CRAWLPROOF_TOKEN) throw new Error('no CRAWLPROOF_TOKEN');
+    if (!secrets.CRAWLPROOF_DB_URL) throw new Error('no CRAWLPROOF_DB_URL');
+    sites = await trackerSites(secrets.CRAWLPROOF_TOKEN);
+  } catch (e) { trafficError = String(e.message || e).slice(0, 200); }
+
+  const stacks = dev2Stacks();
+  if (secrets.CRAWLPROOF_DB_URL && !stacks.has('crawlproof.com')) stacks.set('crawlproof.com', secrets.CRAWLPROOF_DB_URL);
+
+  const ids = [...sites.values()];
+  const jobs = [];
+  if (!trafficError && ids.length) {
+    jobs.push({ url: secrets.CRAWLPROOF_DB_URL, query: visitorsQuery(ids) });
+    jobs.push({ url: secrets.CRAWLPROOF_DB_URL, query: referrersQuery(ids) });
+  }
+  const stackList = [...stacks];
+  for (const [, url] of stackList) jobs.push({ url, query: AUTH_QUERY() });
+
+  let answers;
+  try { answers = await pgJobs(jobs); } catch (e) { answers = jobs.map(() => ({ error: String(e.message || e) })); }
+
+  let visitors = [], referrers = [];
+  if (!trafficError && ids.length) {
+    const [a, b] = answers.splice(0, 2);
+    if (a.error || b.error) trafficError = `crawlproof Postgres: ${(a.error || b.error).slice(0, 200)}`;
+    else { visitors = a.rows; referrers = b.rows; }
+  }
+  if (trafficError) { problems.push(`traffic skipped (${trafficError})`); sites = new Map(); }
+
+  const auth = new Map();
+  stackList.forEach(([host], i) => {
+    const a = answers[i];
+    if (a.error) problems.push(`accounts for ${host} unreadable: ${a.error.slice(0, 100)}`);
+    else auth.set(host, a.rows[0]);
+  });
+  return { sites, visitors, referrers, auth, problems, trafficOk: !trafficError };
+}
+
+// ---------------------------------------------------------------- assemble
+
+const blankChannels = () => ({ search: 0, ai: 0, social: 0, referral: 0, internal: 0, direct: 0 });
+
+export function assemble({ sites, visitors, referrers, auth }) {
+  const byId = new Map([...sites].map(([host, id]) => [id, host]));
+  const ours = new Set([...sites.keys(), ...auth.keys()]);
+  const props = new Map();
+  const get = (host) => {
+    if (!props.has(host)) {
+      props.set(host, {
+        host, tracked: sites.has(host),
+        visitors: 0, engaged: 0, prevVisitors: 0, prevEngaged: 0,
+        pageviews: 0, prevPageviews: 0,
+        ch: blankChannels(), prevCh: blankChannels(),
+        accounts: null,
+      });
+    }
+    return props.get(host);
+  };
+  for (const host of sites.keys()) get(host);
+  for (const r of visitors) {
+    const host = byId.get(r.id); if (!host) continue;
+    const p = get(host);
+    p.visitors = r.v; p.engaged = r.e; p.prevVisitors = r.pv; p.prevEngaged = r.pe;
+  }
+  for (const r of referrers) {
+    const host = byId.get(r.id); if (!host) continue;
+    const p = get(host);
+    const c = channel(r.ref, host, ours);
+    if (r.cur) { p.ch[c] += r.n; p.pageviews += r.n; } else { p.prevCh[c] += r.n; p.prevPageviews += r.n; }
+  }
+  for (const [host, a] of auth) {
+    get(host).accounts = { total: a.total, signups: a.s, prevSignups: a.ps, active: a.a, prevActive: a.pa };
+  }
+  const list = [...props.values()];
+  for (const p of list) {
+    p.acquired = ACQ.reduce((t, k) => t + p.ch[k], 0);
+    p.prevAcquired = ACQ.reduce((t, k) => t + p.prevCh[k], 0);
+  }
+  return list;
+}
+
+export function summarize(props) {
+  const sum = (f) => props.reduce((t, p) => t + (f(p) || 0), 0);
+  const ch = blankChannels(); const prevCh = blankChannels();
+  for (const p of props) for (const k of Object.keys(ch)) { ch[k] += p.ch[k]; prevCh[k] += p.prevCh[k]; }
+  return {
+    properties: props.length,
+    withTraffic: props.filter((p) => p.visitors > 0).length,
+    visitors: sum((p) => p.visitors), prevVisitors: sum((p) => p.prevVisitors),
+    engaged: sum((p) => p.engaged), prevEngaged: sum((p) => p.prevEngaged),
+    pageviews: sum((p) => p.pageviews), prevPageviews: sum((p) => p.prevPageviews),
+    acquired: sum((p) => p.acquired), prevAcquired: sum((p) => p.prevAcquired),
+    ch, prevCh,
+    signups: sum((p) => p.accounts?.signups), prevSignups: sum((p) => p.accounts?.prevSignups),
+    active: sum((p) => p.accounts?.active), prevActive: sum((p) => p.accounts?.prevActive),
+    users: sum((p) => p.accounts?.total),
+    withAccounts: props.filter((p) => p.accounts).length,
+  };
+}
+
+// Ranked by what came from outside: acquired views, then signups, then engaged.
+const rank = (a, b) => (b.acquired - a.acquired) || ((b.accounts?.signups || 0) - (a.accounts?.signups || 0)) || (b.engaged - a.engaged) || (b.visitors - a.visitors) || a.host.localeCompare(b.host);
+const active = (p) => p.visitors > 0 || p.pageviews > 0 || (p.accounts && (p.accounts.signups > 0 || p.accounts.active > 0));
+
+// ---------------------------------------------------------------- render
+
+const n = (v) => Number(v || 0).toLocaleString('en-US');
+const pct = (cur, prev) => (cur === prev ? '' : prev === 0 ? 'new' : `${cur > prev ? '+' : '-'}${Math.round(Math.abs(cur - prev) / prev * 100)}%`);
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+export function subjectLine(s) {
+  return `Fleet weekly, ${RANGE}: ${n(s.acquired)} acquired views (${pct(s.acquired, s.prevAcquired) || '±0'}), ${n(s.signups)} signups (${pct(s.signups, s.prevSignups) || '±0'}), ${n(s.engaged)} engaged visitors`;
+}
+
+const NOTES = [
+  'Visitors: distinct human visitor ids per site (a person on two sites counts twice). The tracker labels broker and swarm traffic as human, so raw visitors are inflated and even engaged visitors are on sites the swarm drives (r4ck.dev, rssamp.com, p0dcasters.com, watchnews.now, genrewatch.com). Acquired views and signups are the acquisition numbers; rows are ranked by them.',
+  'Acquired: human pageviews referred from outside the fleet (search, AI, social, other sites). Our sites linking to each other, and a site linking to itself, are internal and never count as acquisition.',
+  'Active users: accounts whose last sign-in fell in the week; exact for this week, a floor for last week.',
+];
+
+export function renderText(props, s, meta) {
+  const out = [];
+  out.push(`Fleet weekly: ${RANGE} (UTC), against ${label(PREV_START)} to ${label(PREV_END)}`, '');
+  out.push(`Engaged visitors  ${n(s.engaged)} ${pct(s.engaged, s.prevEngaged)}`);
+  out.push(`Visitors          ${n(s.visitors)} ${pct(s.visitors, s.prevVisitors)}  (${s.withTraffic} sites with traffic)`);
+  out.push(`Pageviews         ${n(s.pageviews)} ${pct(s.pageviews, s.prevPageviews)}`);
+  out.push(`Acquired views    ${n(s.acquired)} ${pct(s.acquired, s.prevAcquired)}  search ${n(s.ch.search)} · ai ${n(s.ch.ai)} · social ${n(s.ch.social)} · referral ${n(s.ch.referral)}`);
+  out.push(`Internal / direct ${n(s.ch.internal)} / ${n(s.ch.direct)}`);
+  out.push(`Signups           ${n(s.signups)} ${pct(s.signups, s.prevSignups)}  across ${s.withAccounts} properties with accounts`);
+  out.push(`Active users      ${n(s.active)}  (last week ${n(s.prevActive)}, floor)`);
+  out.push(`Total users       ${n(s.users)}`, '');
+  const rows = props.filter(active).sort(rank);
+  const w = Math.max(8, ...rows.map((p) => p.host.length));
+  out.push(`${'property'.padEnd(w)}  ${'engaged'.padStart(8)} ${'visitors'.padStart(9)} ${'views'.padStart(9)} ${'search'.padStart(7)} ${'ai'.padStart(5)} ${'social'.padStart(7)} ${'refer'.padStart(6)} ${'signups'.padStart(8)} ${'active'.padStart(7)} ${'users'.padStart(7)}`);
+  for (const p of rows) {
+    const a = p.accounts;
+    out.push(`${p.host.padEnd(w)}  ${n(p.engaged).padStart(8)} ${n(p.visitors).padStart(9)} ${n(p.pageviews).padStart(9)} ${n(p.ch.search).padStart(7)} ${n(p.ch.ai).padStart(5)} ${n(p.ch.social).padStart(7)} ${n(p.ch.referral).padStart(6)} ${(a ? n(a.signups) : '-').padStart(8)} ${(a ? n(a.active) : '-').padStart(7)} ${(a ? n(a.total) : '-').padStart(7)}`);
+  }
+  const quiet = props.filter((p) => !active(p)).map((p) => p.host).sort();
+  if (quiet.length) out.push('', `No traffic or signups this week (${quiet.length}): ${quiet.join(', ')}`);
+  if (meta.problems.length) out.push('', 'Sources skipped:', ...meta.problems.map((p) => `  - ${p}`));
+  out.push('', ...NOTES.map((t) => `* ${t}`), '', `Generated by fleet-weekly on ${hostname()} at ${meta.generatedAt}`);
+  return out.join('\n');
+}
+
+const delta = (cur, prev) => {
+  const d = pct(cur, prev);
+  if (!d) return '';
+  const color = d === 'new' || d.startsWith('+') ? '#15803d' : '#b91c1c';
+  return ` <span style="color:${color};font-size:12px">${d}</span>`;
+};
+
+export function renderHtml(props, s, meta) {
+  const tile = (title, value, sub = '') => `<td style="padding:12px 14px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;vertical-align:top">
+    <div style="font-size:12px;color:#64748b;text-transform:uppercase;letter-spacing:.04em">${esc(title)}</div>
+    <div style="font-size:22px;font-weight:700;color:#0f172a;margin-top:4px">${value}</div>
+    <div style="font-size:12px;color:#64748b;margin-top:2px">${sub}</div></td>`;
+  const rows = props.filter(active).sort(rank);
+  const td = (v, extra = '') => `<td style="padding:6px 8px;border-bottom:1px solid #f1f5f9;text-align:right;white-space:nowrap${extra}">${v}</td>`;
+  const body = rows.map((p) => {
+    const a = p.accounts;
+    return `<tr><td style="padding:6px 8px;border-bottom:1px solid #f1f5f9;white-space:nowrap"><a href="https://${esc(p.host)}" style="color:#0f172a;text-decoration:none">${esc(p.host)}</a></td>
+      ${td(n(p.engaged) + delta(p.engaged, p.prevEngaged))}
+      ${td(n(p.visitors), ';color:#64748b')}
+      ${td(n(p.pageviews), ';color:#64748b')}
+      ${td(n(p.acquired) + delta(p.acquired, p.prevAcquired))}
+      ${td(`${n(p.ch.search)} / ${n(p.ch.ai)} / ${n(p.ch.social)} / ${n(p.ch.referral)}`, ';color:#64748b;font-size:12px')}
+      ${td(a ? n(a.signups) + delta(a.signups, a.prevSignups) : '<span style="color:#cbd5e1">-</span>')}
+      ${td(a ? n(a.active) : '<span style="color:#cbd5e1">-</span>')}
+      ${td(a ? n(a.total) : '<span style="color:#cbd5e1">-</span>', ';color:#64748b')}</tr>`;
+  }).join('\n');
+  const th = (t, left = false) => `<th style="padding:6px 8px;text-align:${left ? 'left' : 'right'};font-size:11px;color:#64748b;text-transform:uppercase;border-bottom:2px solid #e2e8f0;white-space:nowrap">${t}</th>`;
+  const quiet = props.filter((p) => !active(p)).map((p) => p.host).sort();
+  return `<!doctype html><html><body style="margin:0;padding:24px;background:#fff;font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:#0f172a">
+<div style="max-width:1000px;margin:0 auto">
+<h1 style="font-size:20px;margin:0 0 4px">Fleet weekly</h1>
+<div style="color:#64748b;font-size:13px;margin-bottom:16px">${esc(RANGE)} (UTC), against ${esc(label(PREV_START))} to ${esc(label(PREV_END))} · ${s.properties} properties</div>
+<table cellspacing="8" style="margin:0 -8px 12px"><tr>
+${tile('Engaged visitors', n(s.engaged) + delta(s.engaged, s.prevEngaged), `${n(s.visitors)} visitors raw ${pct(s.visitors, s.prevVisitors)}`)}
+${tile('Acquired views', n(s.acquired) + delta(s.acquired, s.prevAcquired), `search ${n(s.ch.search)} · ai ${n(s.ch.ai)} · social ${n(s.ch.social)} · referral ${n(s.ch.referral)}`)}
+${tile('Signups', n(s.signups) + delta(s.signups, s.prevSignups), `${s.withAccounts} properties with accounts`)}
+${tile('Active users', n(s.active), `${n(s.users)} users in total`)}
+</tr></table>
+<div style="color:#64748b;font-size:12px;margin-bottom:12px">Pageviews ${n(s.pageviews)} ${pct(s.pageviews, s.prevPageviews)} · internal (our sites to each other) ${n(s.ch.internal)} · direct ${n(s.ch.direct)}</div>
+<table cellspacing="0" style="border-collapse:collapse;width:100%;font-size:13px">
+<tr>${th('Property', true)}${th('Engaged')}${th('Visitors')}${th('Views')}${th('Acquired')}${th('Search / AI / Social / Ref')}${th('Signups')}${th('Active')}${th('Users')}</tr>
+${body}
+</table>
+${quiet.length ? `<p style="color:#64748b;font-size:12px;margin-top:16px"><b>No traffic or signups this week (${quiet.length}):</b> ${quiet.map(esc).join(', ')}</p>` : ''}
+${meta.problems.length ? `<p style="color:#b45309;font-size:12px"><b>Sources skipped:</b><br>${meta.problems.map(esc).join('<br>')}</p>` : ''}
+<ul style="color:#64748b;font-size:12px;padding-left:18px;margin-top:16px">${NOTES.map((t) => `<li>${esc(t)}</li>`).join('')}</ul>
+<p style="color:#94a3b8;font-size:11px">Generated by fleet-weekly on ${esc(hostname())} at ${esc(meta.generatedAt)}</p>
+</div></body></html>`;
+}
+
+// ---------------------------------------------------------------- send
+
+async function resend(key, body) {
+  const r = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || !j.id) throw new Error(`Resend ${r.status}: ${JSON.stringify(j).slice(0, 300)}`);
+  return j.id;
+}
+
+// ---------------------------------------------------------------- main
+
+async function main() {
+  const t0 = Date.now();
+  const secrets = loadSecrets();
+  const data = await collect(secrets);
+  if (!data.trafficOk && !data.auth.size) throw new Error(`no source answered:\n  ${data.problems.join('\n  ')}`);
+  const props = assemble(data);
+  const s = summarize(props);
+  const meta = { generatedAt: new Date().toISOString().replace('T', ' ').slice(0, 16) + ' UTC', start: START, end: END, problems: data.problems, trafficOk: data.trafficOk };
+  const html = renderHtml(props, s, meta);
+  const text = renderText(props, s, meta);
+  const subject = subjectLine(s);
+
+  mkdirSync(join(DATA_DIR, 'out'), { recursive: true });
+  mkdirSync(join(DATA_DIR, 'weeks'), { recursive: true });
+  writeFileSync(join(DATA_DIR, 'out', 'latest.html'), html);
+  writeFileSync(join(DATA_DIR, 'out', 'latest.txt'), text);
+  writeFileSync(join(DATA_DIR, 'weeks', `${END}.json`), JSON.stringify({ meta, subject, summary: s, properties: props }));
+
+  if (DRY) {
+    console.log(text);
+    console.log(`\ndry run · subject: ${subject} · ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+    return;
+  }
+  if (!secrets.RESEND_API_KEY) throw new Error('no RESEND_API_KEY to send with');
+  const id = await resend(secrets.RESEND_API_KEY, { from: FROM, to: TO, subject, html, text });
+  console.log(`sent ${id} to ${TO.join(', ')}: ${subject} (${((Date.now() - t0) / 1000).toFixed(1)}s)`);
+}
+
+if (!process.env.FLEET_WEEKLY_NO_MAIN) {
+  main().catch(async (e) => {
+    const msg = String(e && e.stack || e);
+    console.error(`fleet-weekly: ${msg}`);
+    if (!DRY) {
+      try {
+        const key = process.env.RESEND_API_KEY || loadSecrets().RESEND_API_KEY;
+        if (key) await resend(key, { from: FROM, to: TO, subject: 'Fleet weekly FAILED', text: `The weekly fleet report for ${RANGE} could not be produced.\n\n${msg}\n\nHost: ${hostname()}` });
+      } catch (e2) { console.error(`fleet-weekly: could not mail the failure either: ${e2.message}`); }
+      try {
+        execFileSync('alert', ['--key', 'fleet-weekly', '--every', '24h', `fleet-weekly failed for ${RANGE}: ${String(e && e.message || e).slice(0, 200)}`], { stdio: 'ignore', timeout: 120_000 });
+      } catch { console.error('fleet-weekly: alert failed too'); }
+    }
+    process.exit(1);
+  });
+}
