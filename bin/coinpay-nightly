@@ -258,7 +258,8 @@ async function traffic() {
     p: { sql: `select count(*)::int n from projects where url ~* $1 and archived_at is null`, params: [re] },
     ev: { sql: `select day::text d, page_path p, sum(count)::int n from tracker_event_daily_stats
         where ${mine} and coalesce(kind, 'human') = 'human' and event = 'pageview' and day between $2 and $3 group by 1, 2`, params: [re, addDays(FROM30, -1), DAY] },
-    vis: { sql: `select day::text d, coalesce(kind, 'human') k, count(distinct visitor_id)::int v from tracker_visitor_daily_stats
+    // Real visitors only (engaged): the tracker calls crawler swarms human. See lib/nightly-kit.mjs realVisitors.
+    vis: { sql: `select day::text d, coalesce(kind, 'human') k, count(distinct visitor_id) filter (where engaged or coalesce(kind, 'human') <> 'human')::int v from tracker_visitor_daily_stats
         where ${mine} and day between $2 and $3 group by 1, 2`, params: [re, addDays(FROM30, -1), DAY] },
     ref: { sql: `select referrer_host h, sum(count)::int n from tracker_event_daily_stats
         where ${mine} and coalesce(kind, 'human') = 'human' and event = 'pageview' and day = $2 and coalesce(referrer_host, '') <> '' and referrer_host !~* $3 group by 1 order by 2 desc limit 6`, params: [re, DAY, `(^|\\.)${host}$`] },

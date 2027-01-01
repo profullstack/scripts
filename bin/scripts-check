@@ -106,6 +106,17 @@ for t in test/*.sh; do
   bash "$t" || fail "$t"
 done
 
+# test/*.mjs are pure Node checks of a script's or lib/'s functions.
+for t in test/*.mjs; do
+  [ -f "$t" ] || continue
+  note "test $t"
+  node "$t" || fail "$t"
+done
+for f in lib/*.mjs; do
+  [ -f "$f" ] || continue
+  node --check "$f" >/dev/null 2>&1 || fail "$f does not parse"
+done
+
 # ---------------------------------------------------------------- verdict
 
 if [ "$rc" = 0 ]; then
