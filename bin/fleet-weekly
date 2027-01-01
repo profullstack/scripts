@@ -39,6 +39,7 @@ import { execFile, execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, readdirSync, writeFileSync, existsSync, rmSync, mkdtempSync } from 'node:fs';
 import { homedir, hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { realVisitors } from '../lib/nightly-kit.mjs';
 
 process.env.PATH = [
   join(homedir(), '.local/bin'),
@@ -196,7 +197,9 @@ const visitorsQuery = (ids) => `
     count(distinct visitor_id) filter (where day >= '${START}') ::int as v,
     count(distinct visitor_id) filter (where day >= '${START}' and engaged) ::int as e,
     count(distinct visitor_id) filter (where day <= '${PREV_END}') ::int as pv,
-    count(distinct visitor_id) filter (where day <= '${PREV_END}' and engaged) ::int as pe
+    count(distinct visitor_id) filter (where day <= '${PREV_END}' and engaged) ::int as pe,
+    count(distinct visitor_id) filter (where day >= '${START}' and engaged and pageviews >= 2) ::int as e2,
+    count(distinct visitor_id) filter (where day <= '${PREV_END}' and engaged and pageviews >= 2) ::int as pe2
   from tracker_visitor_daily_stats
   where project_id in (${ids.map(q).join(',')}) and day between '${PREV_START}' and '${END}'
     and coalesce(kind, 'human') = 'human'
@@ -298,7 +301,10 @@ export function assemble({ sites, visitors, referrers, auth }) {
   for (const r of visitors) {
     const host = byId.get(r.id); if (!host) continue;
     const p = get(host);
-    p.visitors = r.v; p.engaged = r.e; p.prevVisitors = r.pv; p.prevEngaged = r.pe;
+    // Engaged, less a swarm that fakes it (lib/nightly-kit.mjs realVisitors: r4ck.dev, 2027-01-01).
+    p.visitors = r.v; p.prevVisitors = r.pv;
+    p.engaged = realVisitors({ engaged: r.e, engagedMulti: r.e2 }).real;
+    p.prevEngaged = realVisitors({ engaged: r.pe, engagedMulti: r.pe2 }).real;
   }
   for (const r of referrers) {
     const host = byId.get(r.id); if (!host) continue;

@@ -137,7 +137,8 @@ async function traffic() {
   const db = await pg(url, {
     ev: { sql: `select day::text d, page_path p, sum(count)::int n from tracker_event_daily_stats
         where project_id = $1 and coalesce(kind, 'human') = 'human' and event = 'pageview' and day between $2 and $3 group by 1, 2`, params: [id, addDays(FROM30, -1), DAY] },
-    vis: { sql: `select day::text d, count(distinct visitor_id)::int v from tracker_visitor_daily_stats
+    // Real visitors only (engaged): the tracker calls crawler swarms human. See lib/nightly-kit.mjs realVisitors.
+    vis: { sql: `select day::text d, count(distinct visitor_id) filter (where engaged)::int v from tracker_visitor_daily_stats
         where project_id = $1 and coalesce(kind, 'human') = 'human' and day between $2 and $3 group by 1`, params: [id, addDays(FROM30, -1), DAY] },
   });
   const per = (d) => {
